@@ -580,9 +580,16 @@ std::vector<const char*> Index::GetDirtyCandidates(const ScanOpts& opts,
 #ifdef _WIN32
   const std::wstring root = WidePath(root_dir_);
   MarkChangedDirs(root, opts);
-  const size_t relist = std::count_if(dirs_.begin(), dirs_.end(), [](const IndexDir* dir) {
-    return dir->changed || !dir->listed;
-  });
+  struct OldDirId {
+    IndexDir* dir;
+    bool listed;
+    uint64_t file;
+  };
+  std::vector<OldDirId> to_relist;
+  for (IndexDir* dir : dirs_) {
+    if (dir->changed || !dir->listed) to_relist.push_back({dir, dir->listed, dir->id.file});
+  }
+  const size_t relist = to_relist.size();
   LOG(INFO) << "Listing " << relist << " of " << dirs_.size() << " directories";
 #else
   int root = open(root_dir_, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -592,41 +599,54 @@ std::vector<const char*> Index::GetDirtyCandidates(const ScanOpts& opts,
 
   CHECK(!splits_.empty());
 
-  std::mutex mutex;
-  std::condition_variable cv;
-  size_t inflight = splits_.size() - 1;
   bool error = false;
   std::vector<const char*> res;
 
-  for (size_t i = 0; i != splits_.size() - 1; ++i) {
-    size_t from = splits_[i];
-    size_t to = splits_[i + 1];
-
-    GlobalThreadPool()->Schedule([&, from, to]() {
-      ON_SCOPE_EXIT(&) {
-        std::unique_lock<std::mutex> lock(mutex);
-        CHECK(inflight);
-        if (--inflight == 0) cv.notify_one();
-      };
-      try {
-        std::vector<StatCandidate> stats;
-        std::vector<const char*> candidates = ScanDirs(
-            git_index_, root, dirs_.data() + from, dirs_.data() + to, caps_, opts, stats);
-        if (!candidates.empty()) {
-          std::unique_lock<std::mutex> lock(mutex);
-          res.insert(res.end(), candidates.begin(), candidates.end());
-          stat_candidates.insert(stat_candidates.end(), stats.begin(), stats.end());
-        }
-      } catch (const Exception&) {
-        std::unique_lock<std::mutex> lock(mutex);
-        error = true;
-      }
-    });
-  }
-
+#ifdef _WIN32
+  if (relist <= 1) {
+    try {
+      res = ScanDirs(git_index_, root, dirs_.data(), dirs_.data() + dirs_.size(), caps_, opts,
+                     stat_candidates);
+    } catch (const Exception&) {
+      error = true;
+    }
+  } else
+#endif
   {
-    std::unique_lock<std::mutex> lock(mutex);
-    while (inflight) cv.wait(lock);
+    std::mutex mutex;
+    std::condition_variable cv;
+    size_t inflight = splits_.size() - 1;
+
+    for (size_t i = 0; i != splits_.size() - 1; ++i) {
+      size_t from = splits_[i];
+      size_t to = splits_[i + 1];
+
+      GlobalThreadPool()->Schedule([&, from, to]() {
+        ON_SCOPE_EXIT(&) {
+          std::unique_lock<std::mutex> lock(mutex);
+          CHECK(inflight);
+          if (--inflight == 0) cv.notify_one();
+        };
+        try {
+          std::vector<StatCandidate> stats;
+          std::vector<const char*> candidates = ScanDirs(
+              git_index_, root, dirs_.data() + from, dirs_.data() + to, caps_, opts, stats);
+          if (!candidates.empty()) {
+            std::unique_lock<std::mutex> lock(mutex);
+            res.insert(res.end(), candidates.begin(), candidates.end());
+            stat_candidates.insert(stat_candidates.end(), stats.begin(), stats.end());
+          }
+        } catch (const Exception&) {
+          std::unique_lock<std::mutex> lock(mutex);
+          error = true;
+        }
+      });
+    }
+
+    {
+      std::unique_lock<std::mutex> lock(mutex);
+      while (inflight) cv.wait(lock);
+    }
   }
 
 #ifdef _WIN32
@@ -637,10 +657,24 @@ std::vector<const char*> Index::GetDirtyCandidates(const ScanOpts& opts,
 #endif
   VERIFY(!error);
 #ifdef _WIN32
-  if (relist) {
+  if (relist >= dirs_.size() / 4 && relist > 0) {
     dirs_by_id_.clear();
     for (IndexDir* dir : dirs_) {
       if (dir->listed) dirs_by_id_.emplace(dir->id.file, dir);
+    }
+  } else if (relist > 0) {
+    for (const OldDirId& old : to_relist) {
+      if (old.dir->listed == old.listed && (!old.listed || old.dir->id.file == old.file)) continue;
+      if (old.listed) {
+        auto range = dirs_by_id_.equal_range(old.file);
+        for (auto it = range.first; it != range.second; ++it) {
+          if (it->second == old.dir) {
+            dirs_by_id_.erase(it);
+            break;
+          }
+        }
+      }
+      if (old.dir->listed) dirs_by_id_.emplace(old.dir->id.file, old.dir);
     }
   }
 #endif

@@ -554,9 +554,7 @@ std::future<std::string> Repo::GetTagName(const git_oid* target) {
   return res;
 }
 
-size_t Repo::CountCommits(const git_oid& from, const git_oid& to) {
-  // Deepening a shallow repository changes the counts of the same commits.
-  const bool shallow = git_repository_is_shallow(repo_) != 0;
+size_t Repo::CountCommits(const git_oid& from, const git_oid& to, bool shallow) {
   if (!shallow) {
     for (const CommitCount& c : commit_counts_) {
       if (git_oid_equal(&c.from, &from) && git_oid_equal(&c.to, &to)) return c.count;
@@ -571,6 +569,15 @@ size_t Repo::CountCommits(const git_oid& from, const git_oid& to) {
     commit_counts_.push_back({from, to, count});
   }
   return count;
+}
+
+const CommitMessage& Repo::GetCommitMessage(const git_oid& id) {
+  if (!has_commit_msg_ || !git_oid_equal(&commit_msg_id_, &id)) {
+    commit_msg_ = gitstatus::GetCommitMessage(repo_, id);
+    commit_msg_id_ = id;
+    has_commit_msg_ = true;
+  }
+  return commit_msg_;
 }
 
 }  // namespace gitstatus

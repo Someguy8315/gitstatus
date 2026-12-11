@@ -17,6 +17,7 @@
 
 #include <time.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <future>
 #include <string>
@@ -40,10 +41,6 @@ namespace gitstatus {
 namespace {
 
 using namespace std::string_literals;
-
-void Truncate(std::string& s, size_t max_len) {
-  if (s.size() > max_len) s.resize(max_len);
-}
 
 void ProcessRequest(const Options& opts, RepoCache& cache, Request req) {
   Timer timer;
@@ -123,11 +120,14 @@ void ProcessRequest(const Options& opts, RepoCache& cache, Request req) {
   if (req.diff) stats = repo->GetIndexStats(head_target, cfg);
 
   // The number of commits in `ref..HEAD` (ahead) or `HEAD..ref` (behind).
+  // Deepening a shallow repository changes the counts of the same commits.
+  int shallow = -1;
   auto Count = [&](const git_reference* ref, bool ahead) {
     const git_oid* target = git_reference_target(ref);
     if (head_target && target) {
-      return ahead ? repo->CountCommits(*target, *head_target)
-                   : repo->CountCommits(*head_target, *target);
+      if (shallow < 0) shallow = git_repository_is_shallow(repo->repo()) != 0;
+      return ahead ? repo->CountCommits(*target, *head_target, shallow != 0)
+                   : repo->CountCommits(*head_target, *target, shallow != 0);
     }
     const char* name = git_reference_name(ref);
     return CountRange(repo->repo(), ahead ? name + "..HEAD"s : "HEAD.."s + name);
@@ -192,10 +192,15 @@ void ProcessRequest(const Options& opts, RepoCache& cache, Request req) {
   // The number of files in the index with assume-unchanged bit set.
   resp.Print(stats.num_assume_unchanged);
 
-  CommitMessage msg = head_target ? GetCommitMessage(repo->repo(), *head_target) : CommitMessage();
-  Truncate(msg.summary, opts.max_commit_summary_length);
-  resp.Print(msg.encoding);
-  resp.Print(msg.summary);
+  if (head_target) {
+    const CommitMessage& msg = repo->GetCommitMessage(*head_target);
+    resp.Print(msg.encoding);
+    resp.Print(StringView(msg.summary.data(),
+                          std::min(msg.summary.size(), opts.max_commit_summary_length)));
+  } else {
+    resp.Print("");
+    resp.Print("");
+  }
 
   success = true;
 }

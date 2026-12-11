@@ -42,6 +42,7 @@
 #include <vector>
 
 #include "check.h"
+#include "git.h"
 #include "index.h"
 #include "options.h"
 #include "string_cmp.h"
@@ -80,7 +81,10 @@ class Repo {
 
   // The number of commits reachable from `to` but not from `from`. Commits are immutable, so the
   // count is reused while both ends stay the same, unless the repository is shallow.
-  size_t CountCommits(const git_oid& from, const git_oid& to);
+  size_t CountCommits(const git_oid& from, const git_oid& to, bool shallow);
+
+  // Returns the commit message for `id`, reusing the previous result while `id` stays the same.
+  const CommitMessage& GetCommitMessage(const git_oid& id);
 
 #ifdef _WIN32
   // Wait for scans before releasing packfile handles and mappings between requests.
@@ -125,6 +129,9 @@ class Repo {
   TagDb tag_db_;
   // The most recent counts: ahead and behind of the upstream and the push remote.
   std::vector<CommitCount> commit_counts_;
+  git_oid commit_msg_id_ = {};
+  bool has_commit_msg_ = false;
+  CommitMessage commit_msg_;
 
   std::unique_ptr<Index> index_;
   VerifiedFiles verified_;
