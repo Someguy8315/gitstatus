@@ -159,11 +159,13 @@ IndexStats Repo::GetIndexStats(const git_oid* head, git_config* cfg) {
 
   if (git_index_) {
     int new_index;
-    VERIFY(!git_index_read_ex(git_index_, 0, &new_index)) << GitError();
+    int error = git_index_read_ex(git_index_, 0, &new_index);
+    // A failed parse can also invalidate the borrowed index entries.
     if (new_index) {
       head_ = {};
       index_.reset();
     }
+    VERIFY(!error) << GitError();
   } else {
     VERIFY(!git_repository_index(&git_index_, repo_)) << GitError();
     // Query an attribute (doesn't matter which) to initialize repo's attribute
@@ -186,6 +188,10 @@ IndexStats Repo::GetIndexStats(const git_oid* head, git_config* cfg) {
 
   std::vector<const char*> dirty_candidates;
   std::vector<StatCandidate> stat_candidates;
+  // Workers borrow the pathspecs below, even if the request fails mid-scan.
+  ON_SCOPE_EXIT(this) {
+    if (Load(inflight_)) Wait();
+  };
   const size_t index_size = git_index_entrycount(git_index_);
   // Taken before listing so that a file modified after its stat was read has a newer mtime.
   const std::time_t scan_start = std::time(nullptr);
@@ -203,7 +209,7 @@ IndexStats Repo::GetIndexStats(const git_oid* head, git_config* cfg) {
       LOG(INFO) << "Index and HEAD unchanged; staged = " << Load(staged_)
                 << ", conflicted = " << Load(conflicted_);
     } else {
-      head_ = *head;
+      head_ = {};
       Store(staged_, {});
       Store(conflicted_, {});
       Store(staged_new_, {});
@@ -249,6 +255,7 @@ IndexStats Repo::GetIndexStats(const git_oid* head, git_config* cfg) {
 
   Wait();
   VERIFY(!Load(error_));
+  if (head && (lim_.max_num_staged || lim_.max_num_conflicted)) head_ = *head;
   RememberVerified(stat_candidates, scan_start, index_size);
 
   size_t num_staged = std::min(Load(staged_), lim_.max_num_staged);
@@ -339,6 +346,8 @@ void Repo::StartDirtyScan(const std::vector<const char*>& paths) {
       ++opt.pathspec.count;
     }
     RunAsync([this, opt]() {
+      if (Load(unstaged_) >= lim_.max_num_unstaged && Load(untracked_) >= lim_.max_num_untracked)
+        return;
       git_diff* diff = nullptr;
       LOG(DEBUG) << "git_diff_index_to_workdir from " << Print(opt.range_start) << " to "
                  << Print(opt.range_end);
@@ -374,8 +383,9 @@ void Repo::StartStagedScan(const git_oid* head) {
   git_commit* commit = nullptr;
   VERIFY(!git_commit_lookup(&commit, repo_, head)) << GitError();
   ON_SCOPE_EXIT(=) { git_commit_free(commit); };
-  git_tree* tree = nullptr;
-  VERIFY(!git_commit_tree(&tree, commit)) << GitError();
+  git_tree* raw_tree = nullptr;
+  VERIFY(!git_commit_tree(&raw_tree, commit)) << GitError();
+  std::shared_ptr<git_tree> tree(raw_tree, git_tree_free);
 
   git_diff_options opt = GIT_DIFF_OPTIONS_INIT;
   opt.flags = GIT_DIFF_EXEMPLARS | GIT_DIFF_INCLUDE_TYPECHANGE_TREES;
@@ -411,7 +421,7 @@ void Repo::StartStagedScan(const git_oid* head) {
       git_diff* diff = nullptr;
       LOG(DEBUG) << "git_diff_tree_to_index from " << Print(opt.range_start) << " to "
                  << Print(opt.range_end);
-      switch (git_diff_tree_to_index(&diff, repo_, tree, git_index_, &opt)) {
+      switch (git_diff_tree_to_index(&diff, repo_, tree.get(), git_index_, &opt)) {
         case 0:
           git_diff_free(diff);
           break;
@@ -503,17 +513,11 @@ void Repo::RunAsync(std::function<void()> f) {
   Inc(inflight_);
   try {
     GlobalThreadPool()->Schedule([this, f = std::move(f)] {
+      ON_SCOPE_EXIT(&) { DecInflight(); };
       try {
-        ON_SCOPE_EXIT(&) { DecInflight(); };
         f();
       } catch (const Exception&) {
-        if (!Load(error_)) {
-          std::unique_lock<std::mutex> lock(mutex_);
-          if (!Load(error_)) {
-            Store(error_, true);
-            cv_.notify_one();
-          }
-        }
+        Store(error_, true);
       }
     });
   } catch (...) {

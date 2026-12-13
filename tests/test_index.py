@@ -173,6 +173,62 @@ class PackRefreshTest(unittest.TestCase):
 
 
 class ChangesTest(unittest.TestCase):
+    def test_worktree_flags(self):
+        with tempfile.TemporaryDirectory(prefix="gitstatusd-") as temporary:
+            root = Path(temporary)
+            init(root)
+            path = root / "file"
+            path.write_text("original\n")
+            git(root, "add", ".")
+            git(root, "commit", "-m", "base")
+            with Daemon(self) as daemon:
+                for flag in ("skip-worktree", "assume-unchanged"):
+                    git(root, "update-index", "--" + flag, "file")
+                    path.write_text("changed\n")
+                    # Old enough for the daemon to cache a verified stat.
+                    os.utime(path, (1000000000, 1000000000))
+                    daemon.check(root, (0, 0, 0, 0))
+                    git(root, "update-index", "--no-" + flag, "file")
+                    daemon.check(root, (0, 1, 0, 0))
+                    git(root, "restore", "file")
+                    daemon.check(root, (0, 0, 0, 0))
+
+    def test_missing_subtree(self):
+        with tempfile.TemporaryDirectory(prefix="gitstatusd-") as temporary:
+            root = Path(temporary)
+            init(root)
+            for i in range(12):
+                directory = root / "tree" / str(i)
+                directory.mkdir(parents=True)
+                (directory / "file").write_text("tracked\n")
+            git(root, "add", ".")
+            git(root, "commit", "-m", "base")
+            with Daemon(self) as daemon:
+                git(root, "sparse-checkout", "set", "tree/0")
+                daemon.check(root, (0, 0, 0, 0))
+                rmtree(root / "tree")
+                daemon.check(root, (0, 1, 0, 0))
+                git(root, "sparse-checkout", "disable")
+                git(root, "restore", "tree")
+                daemon.check(root, (0, 0, 0, 0))
+                rmtree(root / "tree")
+                daemon.check(root, (0, 12, 0, 0))
+
+    def test_shard_remainder(self):
+        with tempfile.TemporaryDirectory(prefix="gitstatusd-") as temporary:
+            root = Path(temporary)
+            init(root)
+            # Sixteen full shards plus one small directory with one worker.
+            weight = 64 if os.name == "nt" else 512
+            paths = [f"file{i}" for i in range(weight - 17)]
+            paths.extend(f"d{i}/{j}" for i in range(1, 16) for j in range(weight - 1))
+            paths.append("d0/file")
+            blob = git(root, "hash-object", "-w", "--stdin", input=b"x").strip()
+            entries = "".join(f"100644 {blob}\t{path}\n" for path in paths)
+            git(root, "update-index", "--index-info", input=entries.encode())
+            with Daemon(self, ("-t", "1", "-u", "1", "-d", "0")) as daemon:
+                self.assertEqual(daemon.counts(root), (len(paths), 1, 0, 0))
+
     def test_touched_files(self):
         with tempfile.TemporaryDirectory(prefix="gitstatusd-") as temporary:
             root = Path(temporary)
@@ -340,6 +396,13 @@ class SubmoduleTest(unittest.TestCase):
                 daemon.check(root, (0, 1, 0, 0))
                 git(sub, "checkout", "-q", "main")
                 daemon.check(root, (0, 0, 0, 0))
+
+                git(root, "submodule", "deinit", "-f", "--all")
+                daemon.check(root, (0, 0, 0, 0))
+                git(root, "submodule", "update", "--init")
+                git(sub, "checkout", "-q", "HEAD~1")
+                daemon.check(root, (0, 1, 0, 0))
+                git(sub, "checkout", "-q", "main")
 
                 # Replacing .git with a file pointing to a different directory.
                 git(root, "submodule", "absorbgitdirs")

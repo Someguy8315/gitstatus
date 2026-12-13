@@ -17,7 +17,9 @@
 
 #include "index.h"
 
-#ifndef _WIN32
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <dirent.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -70,6 +72,11 @@ bool MTimeEq(const git_index_time& index, const struct timespec& workdir) {
 #endif
 }
 
+bool CheckWorktree(const git_index_entry* entry) {
+  return !(entry->flags & GIT_INDEX_ENTRY_VALID) &&
+         !(entry->flags_extended & GIT_INDEX_ENTRY_SKIP_WORKTREE);
+}
+
 bool IsModified(const git_index_entry* entry, const Stat& st, const RepoCaps& caps) {
   mode_t mode = st.st_mode;
   if (S_ISREG(mode)) {
@@ -105,10 +112,30 @@ bool IsModified(const git_index_entry* entry, const Stat& st, const RepoCaps& ca
   return res;
 }
 
-// Whether a file whose stat differs from its index entry is a dirty candidate. Appends it to
-// `stat_candidates` if so.
-bool IsStatCandidate(const git_index_entry* entry, const Stat& st, const ScanOpts& opts,
-                     std::vector<StatCandidate>& stat_candidates) {
+#ifdef _WIN32
+using ScanRoot = const std::wstring&;
+#else
+using ScanRoot = int;
+#endif
+
+bool IsStatCandidate(ScanRoot root, const git_index_entry* entry, const Stat& st,
+                     const ScanOpts& opts, std::vector<StatCandidate>& stat_candidates) {
+  // An existing gitlink directory without .git is uninitialized. Probe on every query:
+  // initializing a submodule need not change its parent directory's listing.
+  if (entry->mode == GIT_FILEMODE_COMMIT && S_ISDIR(st.st_mode)) {
+#ifdef _WIN32
+    std::wstring path = root;
+    AppendWidePath(path, StringView(entry->path));
+    path += L"\\.git";
+    return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES ||
+           GetLastError() != ERROR_FILE_NOT_FOUND;
+#else
+    struct stat marker;
+    return !fstatat(root, (std::string(entry->path) + "/.git").c_str(), &marker,
+                    AT_SYMLINK_NOFOLLOW) ||
+           errno != ENOENT;
+#endif
+  }
   if (!S_ISREG(st.st_mode) || GIT_INDEX_ENTRY_STAGE(entry)) return true;
   if (opts.verified) {
     auto it = opts.verified->find(entry->path);
@@ -149,9 +176,8 @@ std::vector<const char*> ScanDirs(git_index* index, const std::wstring& root,
       dir.candidates.push_back(path);
     };
 
-    auto AddUnmached = [&](StringView basename) {
-      if (str.Eq(basename, StringView(".git/"))) return;
-      AddCandidate(basename.len ? "new" : "unreadable", dir.arena.StrCat(dir.path, basename));
+    auto Deleted = [&](const git_index_entry* file) {
+      if (CheckWorktree(file)) AddCandidate("deleted", file->path);
     };
 
     auto Basename = [&](const git_index_entry* e) { return e->path + dir.path.len; };
@@ -161,7 +187,8 @@ std::vector<const char*> ScanDirs(git_index* index, const std::wstring& root,
     dir_path = root;
     AppendWidePath(dir_path, dir.path);
     if (!(dir.listed = ListDir(dir_path, arena, entries, caps.case_sensitive, &dir.id))) {
-      AddUnmached("");
+      // Subdirectories have their own scans. A directory pathspec would diff them again.
+      for (const auto* file : dir.files) Deleted(file);
       return;
     }
 
@@ -176,9 +203,9 @@ std::vector<const char*> ScanDirs(git_index* index, const std::wstring& root,
       for (; file != file_end; ++file) {
         int cmp = str.Cmp(Basename(*file), entry);
         if (cmp < 0) {
-          AddCandidate("deleted", (*file)->path);
+          Deleted(*file);
         } else if (cmp == 0) {
-          if (IsModified(*file, EntryStat(entry), caps)) {
+          if (CheckWorktree(*file) && IsModified(*file, EntryStat(entry), caps)) {
             dir.modified.push_back({*file, EntryStat(entry)});
           }
           matched = true;
@@ -204,11 +231,12 @@ std::vector<const char*> ScanDirs(git_index* index, const std::wstring& root,
       if (!matched) {
         StringView basename(entry);
         if (entry[-1] == DT_DIR) entry[basename.len++] = '/';
-        AddUnmached(basename);
+        if (!str.Eq(basename, StringView(".git/")))
+          AddCandidate("new", dir.arena.StrCat(dir.path, basename));
       }
     }
 
-    for (; file != file_end; ++file) AddCandidate("deleted", (*file)->path);
+    for (; file != file_end; ++file) Deleted(*file);
     dir.changed = false;
   };
 
@@ -217,7 +245,7 @@ std::vector<const char*> ScanDirs(git_index* index, const std::wstring& root,
     if (dir.changed || !dir.listed) List(dir);
     dirty_candidates.insert(dirty_candidates.end(), dir.candidates.begin(), dir.candidates.end());
     for (const StatCandidate& m : dir.modified) {
-      if (IsStatCandidate(m.entry, m.st, opts, stat_candidates)) {
+      if (IsStatCandidate(root, m.entry, m.st, opts, stat_candidates)) {
         LOG(DEBUG) << "Dirty candidate (modified): " << Print(m.entry->path);
         dirty_candidates.push_back(m.entry->path);
       }
@@ -302,27 +330,25 @@ std::vector<const char*> ScanDirs(git_index* index, int root_fd, IndexDir* const
 
     auto Basename = [&](const git_index_entry* e) { return e->path + dir.path.len; };
 
-    auto AddUnmached = [&](StringView basename) {
-      if (!basename.len) {
-        dir.st = {};
-        dir.unmatched.clear();
-        dir.arena.Reuse();
-      } else if (str.Eq(basename, StringView(".git/"))) {
-        return;
-      }
-      char* path = dir.arena.StrCat(dir.path, basename);
-      dir.unmatched.push_back(path);
-      AddCandidate(basename.len ? "new" : "unreadable", path);
+    auto Deleted = [&](const git_index_entry* file) {
+      if (CheckWorktree(file)) AddCandidate("deleted", file->path);
     };
 
-    auto StatFiles = [&]() {
+    auto Unreadable = [&]() {
+      dir.st = {};
+      dir.unmatched.clear();
+      dir.arena.Reuse();
+      for (const auto* file : dir.files) Deleted(file);
+    };
+
+    auto StatFile = [&](const git_index_entry* file, const char* name) {
+      if (!CheckWorktree(file)) return;
       struct stat st;
-      for (const git_index_entry* file : dir.files) {
-        if (fstatat(*dir_fd, Basename(file), &st, AT_SYMLINK_NOFOLLOW)) {
-          AddCandidate(errno == ENOENT ? "deleted" : "unreadable", file->path);
-        } else if (IsModified(file, st, caps) && IsStatCandidate(file, st, opts, stat_candidates)) {
-          AddCandidate(nullptr, file->path);
-        }
+      if (fstatat(*dir_fd, name, &st, AT_SYMLINK_NOFOLLOW)) {
+        AddCandidate(errno == ENOENT ? "deleted" : "unreadable", file->path);
+      } else if (IsModified(file, st, caps) &&
+                 IsStatCandidate(root_fd, file, st, opts, stat_candidates)) {
+        AddCandidate(nullptr, file->path);
       }
     };
 
@@ -346,23 +372,23 @@ std::vector<const char*> ScanDirs(git_index* index, int root_fd, IndexDir* const
     }
     if (*dir_fd < 0) {
       CloseAll();
-      AddUnmached("");
+      Unreadable();
       continue;
     }
 
     if (!opts.include_untracked) {
-      StatFiles();
+      for (const auto* file : dir.files) StatFile(file, Basename(file));
       continue;
     }
 
     if (opts.untracked_cache != Tribool::kFalse) {
       struct stat st;
       if (fstat(*dir_fd, &st)) {
-        AddUnmached("");
+        Unreadable();
         continue;
       }
       if (opts.untracked_cache == Tribool::kTrue && StatEq(st, dir.st)) {
-        StatFiles();
+        for (const auto* file : dir.files) StatFile(file, Basename(file));
         for (const char* path : dir.unmatched) AddCandidate("new", path);
         continue;
       }
@@ -372,7 +398,7 @@ std::vector<const char*> ScanDirs(git_index* index, int root_fd, IndexDir* const
     entries.clear();
     arena.Reuse();
     if (!ListDir(*dir_fd, arena, entries, caps.precompose_unicode, caps.case_sensitive)) {
-      AddUnmached("");
+      Unreadable();
       continue;
     }
     dir.unmatched.clear();
@@ -389,15 +415,9 @@ std::vector<const char*> ScanDirs(git_index* index, int root_fd, IndexDir* const
       for (; file != file_end; ++file) {
         int cmp = str.Cmp(Basename(*file), entry);
         if (cmp < 0) {
-          AddCandidate("deleted", (*file)->path);
+          Deleted(*file);
         } else if (cmp == 0) {
-          struct stat st;
-          if (fstatat(*dir_fd, entry, &st, AT_SYMLINK_NOFOLLOW)) {
-            AddCandidate("unreadable", (*file)->path);
-          } else if (IsModified(*file, st, caps) &&
-                     IsStatCandidate(*file, st, opts, stat_candidates)) {
-            AddCandidate(nullptr, (*file)->path);
-          }
+          StatFile(*file, entry);
           matched = true;
           ++file;
           break;
@@ -421,11 +441,14 @@ std::vector<const char*> ScanDirs(git_index* index, int root_fd, IndexDir* const
       if (!matched) {
         StringView basename(entry);
         if (entry[-1] == DT_DIR) entry[basename.len++] = '/';
-        AddUnmached(basename);
+        if (str.Eq(basename, StringView(".git/"))) continue;
+        char* path = dir.arena.StrCat(dir.path, basename);
+        dir.unmatched.push_back(path);
+        AddCandidate("new", path);
       }
     }
 
-    for (; file != file_end; ++file) AddCandidate("deleted", (*file)->path);
+    for (; file != file_end; ++file) Deleted(*file);
   }
 
   return dirty_candidates;
@@ -527,7 +550,8 @@ void Index::InitSplits(size_t total_weight) {
   constexpr size_t kMinShardWeight = 512;
 #endif
   const size_t kNumShards = 16 * GlobalThreadPool()->num_threads();
-  const size_t shard_weight = std::max(kMinShardWeight, total_weight / kNumShards);
+  const size_t shard_weight =
+      std::max(kMinShardWeight, (total_weight + kNumShards - 1) / kNumShards);
 
   splits_.reserve(kNumShards + 1);
   splits_.push_back(0);
