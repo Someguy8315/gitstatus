@@ -23,6 +23,7 @@
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
+#include <utime.h>
 
 #include <cerrno>
 #include <cstring>
@@ -47,6 +48,16 @@ void Touch(const char* path) {
   int fd = creat(path, 0444);
   VERIFY(fd >= 0) << Errno();
   CHECK(!close(fd)) << Errno();
+}
+
+struct stat Backdate(const char* path) {
+  // Give even coarse clocks a distinct starting time without blocking a scan worker.
+  const std::time_t old = std::time(nullptr) - 60;
+  const struct utimbuf times = {old, old};
+  VERIFY(!utime(path, &times)) << Errno();
+  struct stat st;
+  VERIFY(!lstat(path, &st)) << Errno();
+  return st;
 }
 
 bool StatChanged(const char* path, const struct stat& prev) {
@@ -117,18 +128,12 @@ bool CheckDirMtime(const char* root_dir) {
     std::string a_dir = tmp + "/a";
     VERIFY(!mkdir(a_dir.c_str(), 0755)) << Errno();
     ON_SCOPE_EXIT(&) { rmdir(a_dir.c_str()); };
-    struct stat a_st;
-    VERIFY(!lstat(a_dir.c_str(), &a_st)) << Errno();
+    const struct stat a_st = Backdate(a_dir.c_str());
 
     std::string b_dir = tmp + "/b";
     VERIFY(!mkdir(b_dir.c_str(), 0755)) << Errno();
     ON_SCOPE_EXIT(&) { rmdir(b_dir.c_str()); };
-    struct stat b_st;
-    VERIFY(!lstat(b_dir.c_str(), &b_st)) << Errno();
-
-    while (sleep(1)) {
-      // zzzz
-    }
+    const struct stat b_st = Backdate(b_dir.c_str());
 
     std::string a1 = a_dir + "/1";
     VERIFY(!mkdir(a1.c_str(), 0755)) << Errno();
