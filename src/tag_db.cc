@@ -340,17 +340,18 @@ bool TagDb::TagHasTarget(const char* name, const git_oid* target) const {
   }
 
   if (git_reference_type(ref) == GIT_REFERENCE_SYMBOLIC) return false;
-  const git_oid* oid = git_reference_target_peel(ref) ?: git_reference_target(ref);
-  if (git_oid_equal(oid, target)) return true;
+  // A copy, because the ID of a nested tag's target is freed with the tag.
+  git_oid oid = *(git_reference_target_peel(ref) ?: git_reference_target(ref));
+  if (git_oid_equal(&oid, target)) return true;
 
   for (int i = 0; i != kMaxDerefCount; ++i) {
     git_tag* tag;
-    if (git_tag_lookup(&tag, repo_, oid)) return false;
+    if (git_tag_lookup(&tag, repo_, &oid)) return false;
     ON_SCOPE_EXIT(&) { git_tag_free(tag); };
     if (git_tag_target_type(tag) == GIT_OBJECT_COMMIT) {
       return git_oid_equal(git_tag_target_id(tag), target);
     }
-    oid = git_tag_target_id(tag);
+    oid = *git_tag_target_id(tag);
   }
 
   return false;

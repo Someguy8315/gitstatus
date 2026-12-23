@@ -329,6 +329,19 @@ class UpstreamTest(unittest.TestCase):
                 check(0, 0)
 
 
+class TagTest(unittest.TestCase):
+    def test_nested_tag(self):
+        with tempfile.TemporaryDirectory(prefix="gitstatusd-") as temporary:
+            root = Path(temporary)
+            init(root)
+            git(root, "commit", "--allow-empty", "-m", "base")
+            git(root, "tag", "-a", "inner", "-m", "inner")
+            # libgit2 does not cache tags over 4 KB, so this one is freed before inner is read.
+            git(root, "tag", "-a", "outer", "inner", "-m", "outer\n" * 1000)
+            with Daemon(self) as daemon:
+                self.assertEqual(daemon.fields(root)[17], "outer")
+
+
 class JournalTest(unittest.TestCase):
     def test_changes_between_queries(self):
         with tempfile.TemporaryDirectory(prefix="gitstatusd-") as temporary:
