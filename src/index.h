@@ -97,6 +97,7 @@ struct IndexDir {
 class Index {
  public:
   Index(git_repository* repo, git_index* index);
+  ~Index();
 
   // Stat candidates are also appended to `stat_candidates`.
   std::vector<const char*> GetDirtyCandidates(const ScanOpts& opts,

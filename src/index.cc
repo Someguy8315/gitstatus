@@ -487,6 +487,11 @@ Index::Index(git_repository* repo, git_index* index)
   InitSplits(total_weight);
 }
 
+Index::~Index() {
+  // The arena frees the directories without destroying them, but they own memory outside of it.
+  for (IndexDir* dir : dirs_) dir->~IndexDir();
+}
+
 size_t Index::InitDirs(git_index* index) {
   const Str<> str(IsCaseSensitive(index));
   const size_t index_size = git_index_entrycount(index);
