@@ -19,7 +19,9 @@
 > `--recurse-submodules` or run `git submodule update --init`). Indexes with an omitted checksum
 > (`index.skipHash`, also enabled by `feature.manyFiles`) are compared by content on each daemon
 > query so rebases and other index replacements cannot leave stale status. Other platforms still
-> use `./build`, which compiles the same submodule.
+> use `./build`, which compiles the same submodule. `./install-local` also installs the result: the
+> daemon to `~/.local/bin` and the matching Zsh bindings to `~/.local/share/gitstatus`, where
+> `POWERLEVEL9K_GITSTATUS_DIR` should point.
 > On Windows, each query releases object databases and their packfile handles/mappings before
 > replying, without discarding the index and directory caches. Otherwise an idle daemon prevents
 > fetch/repack from deleting old packs. Linux keeps these resources cached: unlinking open or

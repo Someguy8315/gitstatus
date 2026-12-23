@@ -13,4 +13,5 @@
 /Makefile      text eol=lf
 /build         text eol=lf
 /install       text eol=lf
+/install-local text eol=lf
 /mbuild        text eol=lf

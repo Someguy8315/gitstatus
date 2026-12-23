@@ -1,0 +1,24 @@
+#!/bin/sh
+#
+# Build gitstatusd from this checkout and install it for the current user:
+#
+#   ~/.local/bin/gitstatusd    the daemon
+#   ~/.local/share/gitstatus   the matching Zsh bindings, and the installed commit in `commit`
+#
+# The bindings refuse a daemon of a different version, so nothing is replaced until the build succeeds.
+
+set -ue
+
+cd -- "$(dirname -- "$0")"
+./build
+
+bin="$HOME"/.local/bin
+share="$HOME"/.local/share/gitstatus
+mkdir -p -- "$bin" "$share"/usrbin
+# Copy first and then rename: a running daemon can be replaced but not written to.
+cp -- usrbin/gitstatusd "$bin"/gitstatusd.new
+cp -- gitstatus.plugin.zsh install build.info install.info "$share"
+ln -sfn -- ../../../bin/gitstatusd "$share"/usrbin/gitstatusd
+mv -f -- "$bin"/gitstatusd.new "$bin"/gitstatusd
+# Last, so that an interrupted install is repeated.
+git rev-parse HEAD >"$share"/commit
