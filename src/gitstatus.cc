@@ -22,12 +22,14 @@
 #include <io.h>
 #include <windows.h>
 #else
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <future>
 #include <memory>
@@ -112,8 +114,9 @@ void CollectSubmoduleTasks(RepoCache& cache, Repo* parent, const std::string& pa
                            int depth, std::unordered_set<Repo*>& visited,
                            std::vector<SubmoduleTask>& out) {
   constexpr int kMaxSubmoduleDepth = 16;
-  if (depth >= kMaxSubmoduleDepth) return;
   const std::vector<Gitlink>& links = parent->GetGitlinks(!parent_refreshed);
+  // Never report a truncated recursive query as a complete, clean tree.
+  VERIFY(depth < kMaxSubmoduleDepth || links.empty()) << "Submodule nesting limit exceeded";
   for (const Gitlink& link : links) {
     std::string rel = prefix.empty() ? link.path : prefix + "/" + link.path;
     std::string sub_dir = parent_workdir + "/" + link.path;
@@ -138,7 +141,148 @@ void CollectSubmoduleTasks(RepoCache& cache, Repo* parent, const std::string& pa
   }
 }
 
-SubmoduleResult ScanSubmodule(const SubmoduleTask& task, bool diff) {
+// Git estimates abbreviation width from packed objects. Read just the 12-byte
+// PACK headers, once per request, without enumerating objects or commits.
+unsigned AbbrevWidth(git_repository* repo, git_config* cfg) {
+  int32_t configured;
+  if (!git_config_get_int32(&configured, cfg, "core.abbrev") &&
+      configured >= 4 && configured <= GIT_OID_HEXSZ) return configured;
+  int enabled;
+  if (!git_config_get_bool(&enabled, cfg, "core.abbrev") && !enabled) return GIT_OID_HEXSZ;
+
+  std::string dir = git_repository_commondir(repo) + "objects/pack/"s;
+  Arena arena;
+  std::vector<char*> files;
+#ifdef _WIN32
+  if (!ListDir(WidePath(dir.c_str()), arena, files, true)) return 7;
+#else
+  int fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (fd < 0) return 7;
+  ON_SCOPE_EXIT(=) { close(fd); };
+  if (!ListDir(fd, arena, files, false, true)) return 7;
+#endif
+  uint64_t count = 0;
+  for (const char* name : files) {
+    size_t len = std::strlen(name);
+    if (len < 10 || std::strncmp(name, "pack-", 5) || std::strcmp(name + len - 5, ".pack")) continue;
+    std::string path = dir + name;
+#ifdef _WIN32
+    FILE* file = _wfopen(WidePath(path.c_str()).c_str(), L"rb");
+#else
+    FILE* file = std::fopen(path.c_str(), "rb");
+#endif
+    if (!file) continue;
+    ON_SCOPE_EXIT(=) { std::fclose(file); };
+    unsigned char header[12];
+    if (std::fread(header, 1, sizeof(header), file) == sizeof(header) &&
+        !std::memcmp(header, "PACK", 4)) {
+      count += (uint32_t(header[8]) << 24) | (header[9] << 16) | (header[10] << 8) | header[11];
+    }
+  }
+  unsigned width = 0;
+  for (; count; count >>= 2) ++width;
+  return std::max(7u, width);
+}
+
+// libgit2 lacks --contains. Search first-parent chains breadth first for
+// tag~N names. Bound the work on repositories with unrelated tag histories.
+std::string ContainingTag(git_repository* repo, const git_oid* target) {
+  git_reference_iterator* iter = nullptr;
+  if (git_reference_iterator_glob_new(&iter, repo, "refs/tags/*")) return {};
+  ON_SCOPE_EXIT(=) { git_reference_iterator_free(iter); };
+  struct Candidate {
+    std::string tag;
+    git_oid oid;
+    size_t distance;
+  };
+  constexpr size_t limit = 4096;
+  std::vector<Candidate> queue;
+  git_reference* ref = nullptr;
+  while (queue.size() < limit && !git_reference_next(&ref, iter)) {
+    ON_SCOPE_EXIT(=) { git_reference_free(ref); };
+    git_object* commit = nullptr;
+    if (git_reference_peel(&commit, ref, GIT_OBJECT_COMMIT)) continue;
+    ON_SCOPE_EXIT(=) { git_object_free(commit); };
+    queue.push_back({git_reference_name(ref) + 10, *git_object_id(commit), 0});
+  }
+  std::unordered_set<std::string> seen;
+  for (size_t i = 0; i < queue.size(); ++i) {
+    const Candidate& c = queue[i];
+    if (git_oid_equal(&c.oid, target)) return c.tag + "~" + std::to_string(c.distance);
+    if (queue.size() == limit || !seen.insert(git_oid_tostr_s(&c.oid)).second) continue;
+    git_commit* commit = nullptr;
+    if (git_commit_lookup(&commit, repo, &c.oid)) continue;
+    ON_SCOPE_EXIT(=) { git_commit_free(commit); };
+    if (const git_oid* parent = git_commit_parent_id(commit, 0))
+      queue.push_back({c.tag, *parent, c.distance + 1});
+  }
+  return {};
+}
+
+// A tag-based description depends on the commit and the complete tag set.
+// Skip caching when history can deepen or the snapshot would be large.
+std::string DescriptionKey(git_repository* repo, const git_oid* oid) {
+  if (git_repository_is_shallow(repo)) return {};
+  git_reference_iterator* iter = nullptr;
+  if (git_reference_iterator_new(&iter, repo)) return {};
+  ON_SCOPE_EXIT(=) { git_reference_iterator_free(iter); };
+  std::string key(git_oid_tostr_s(oid));
+  git_reference* ref = nullptr;
+  int rc;
+  while (!(rc = git_reference_next(&ref, iter))) {
+    ON_SCOPE_EXIT(=) { git_reference_free(ref); };
+    const char* name = git_reference_name(ref);
+    if (std::strncmp(name, "refs/tags/", 10)) continue;
+    const git_oid* target = git_reference_target(ref);
+    if (!target) return {};
+    key.append(name + 10).push_back('\0');
+    key.append(reinterpret_cast<const char*>(target->id), GIT_OID_RAWSZ);
+    if (key.size() > 128 * 1024) return {};
+  }
+  return rc == GIT_ITEROVER ? key : std::string();
+}
+
+std::string DescribeSubmodule(Repo* sub, git_config* cfg, const git_oid* oid) {
+  git_repository* repo = sub->repo();
+  auto render = [&](git_describe_result* result) {
+    // Abbreviation width and uniqueness can change even without a ref update.
+    git_describe_format_options format = GIT_DESCRIBE_FORMAT_OPTIONS_INIT;
+    format.abbreviated_size = AbbrevWidth(repo, cfg);
+    git_buf buf = {};
+    ON_SCOPE_EXIT(&) { git_buf_dispose(&buf); };
+    if (git_describe_format(&buf, result, &format)) return std::string();
+    return std::string(buf.ptr, buf.size);
+  };
+  auto& cache = sub->description();
+  std::string key = DescriptionKey(repo, oid);
+  if (cache.result && cache.key == key) return render(cache.result.get());
+  cache.result.reset();
+  git_object* commit = nullptr;
+  if (git_object_lookup(&commit, repo, oid, GIT_OBJECT_COMMIT)) return {};
+  ON_SCOPE_EXIT(=) { git_object_free(commit); };
+  // An annotated ancestor takes precedence even over an exact lightweight tag.
+  for (auto strategy : {GIT_DESCRIBE_DEFAULT, GIT_DESCRIBE_TAGS, GIT_DESCRIBE_ALL}) {
+    if (strategy == GIT_DESCRIBE_ALL) {
+      std::string contains = ContainingTag(repo, oid);
+      if (!contains.empty()) return contains;
+    }
+    git_describe_options opts = GIT_DESCRIBE_OPTIONS_INIT;
+    opts.describe_strategy = strategy;
+    opts.show_commit_oid_as_fallback = strategy == GIT_DESCRIBE_ALL;
+    git_describe_result* result = nullptr;
+    if (git_describe_commit(&result, commit, &opts)) continue;
+    if (strategy != GIT_DESCRIBE_ALL && !key.empty()) {
+      cache.key = std::move(key);
+      cache.result.reset(result);
+      return render(result);
+    }
+    ON_SCOPE_EXIT(=) { git_describe_result_free(result); };
+    return render(result);
+  }
+  return {};
+}
+
+SubmoduleResult ScanSubmodule(const SubmoduleTask& task, bool diff, bool describe) {
   SubmoduleResult res;
   res.path = task.rel_path;
   res.expected_oid = git_oid_tostr_s(&task.expected_oid);
@@ -162,7 +306,8 @@ SubmoduleResult ScanSubmodule(const SubmoduleTask& task, bool diff) {
     ON_SCOPE_EXIT(=) { git_reference_free(head); };
 
     const git_oid* head_target = git_reference_target(head);
-    std::future<std::string> tag = task.repo->GetTagName(head_target);
+    std::future<std::string> tag;
+    if (!describe) tag = task.repo->GetTagName(head_target);
     ON_SCOPE_EXIT(&) {
       if (tag.valid()) {
         try {
@@ -188,7 +333,8 @@ SubmoduleResult ScanSubmodule(const SubmoduleTask& task, bool diff) {
       res.untracked = sub_stats.num_untracked;
     }
 
-    res.tag = tag.get();
+    if (!describe) res.tag = tag.get();
+    else if (head_target) res.tag = DescribeSubmodule(task.repo, cfg, head_target);
   } catch (const Exception&) {
     if (!task.conflicted) res.state = '-';
   }
@@ -197,7 +343,7 @@ SubmoduleResult ScanSubmodule(const SubmoduleTask& task, bool diff) {
 
 std::vector<SubmoduleResult> ScanSubmodules(const Options& opts, RepoCache& cache, Repo* root,
                                             StringView root_workdir, bool root_refreshed,
-                                            bool diff, bool recursive) {
+                                            bool diff, bool recursive, bool describe) {
   std::vector<SubmoduleTask> tasks;
   std::unordered_set<Repo*> visited;
   visited.insert(root);
@@ -212,7 +358,7 @@ std::vector<SubmoduleResult> ScanSubmodules(const Options& opts, RepoCache& cach
 
   if (initialized <= 1 || opts.num_threads <= 1) {
     for (size_t i = 0; i != tasks.size(); ++i) {
-      results[i] = ScanSubmodule(tasks[i], diff);
+      results[i] = ScanSubmodule(tasks[i], diff, describe);
     }
   } else {
     // Use a separate outer pool so inner GlobalThreadPool() calls in GetIndexStats/GetTagName
@@ -225,11 +371,11 @@ std::vector<SubmoduleResult> ScanSubmodules(const Options& opts, RepoCache& cach
         serial_indices.push_back(i);
         continue;
       }
-      pool->Schedule([&, i]() { results[i] = ScanSubmodule(tasks[i], diff); });
+      pool->Schedule([&, i]() { results[i] = ScanSubmodule(tasks[i], diff, describe); });
     }
     pool->Wait();
     for (size_t i : serial_indices) {
-      results[i] = ScanSubmodule(tasks[i], diff);
+      results[i] = ScanSubmodule(tasks[i], diff, describe);
     }
   }
 
@@ -268,8 +414,6 @@ void AppendTags(Repo* repo, ResponseWriter& resp) {
       if (loose.strings[i]) names.emplace_back(loose.strings[i]);
     }
   }
-  // libgit2 has GIT_OPT_DISABLE_READNG_PACKED_TAGS enabled; merge packed tags from TagDb.
-  repo->tag_db().AppendPackedTags(names);
   std::sort(names.begin(), names.end());
   names.erase(std::unique(names.begin(), names.end()), names.end());
   for (size_t i = 0; i != names.size(); ++i) {
@@ -298,10 +442,9 @@ void AppendStashes(git_repository* repo, ResponseWriter& resp) {
   }
 }
 
-std::string ShortOid(git_odb* odb, const git_oid& oid) {
+std::string ShortOid(git_odb* odb, const git_oid& oid, size_t len) {
   char full[GIT_OID_HEXSZ + 1];
   git_oid_tostr(full, sizeof(full), &oid);
-  size_t len = 7;
   if (odb) {
     git_oid found;
     while (len < GIT_OID_HEXSZ) {
@@ -319,7 +462,7 @@ std::string ShortOid(git_odb* odb, const git_oid& oid) {
   return std::string(full, len);
 }
 
-void AppendLog(Repo* r, const git_oid* head_target, const std::string& head_branch,
+void AppendLog(Repo* r, git_config* cfg, const git_oid* head_target, const std::string& head_branch,
                size_t max_count, bool decorate, ResponseWriter& resp) {
   git_repository* repo = r->repo();
   if (!head_target || max_count == 0) return;
@@ -328,11 +471,11 @@ void AppendLog(Repo* r, const git_oid* head_target, const std::string& head_bran
   if (git_revwalk_new(&walk, repo) != 0) return;
   ON_SCOPE_EXIT(=) { git_revwalk_free(walk); };
 
-  git_revwalk_sorting(walk, GIT_SORT_TOPOLOGICAL | GIT_SORT_TIME);
+  // Git's default log order is reverse chronological. Topological ordering
+  // walks the whole graph even when only one commit was requested.
   if (git_revwalk_push(walk, head_target) != 0) return;
 
   struct LogEntry {
-    git_oid oid;
     std::string hex;
     std::string short_oid;
     std::string summary;
@@ -344,6 +487,7 @@ void AppendLog(Repo* r, const git_oid* head_target, const std::string& head_bran
     if (odb) git_odb_free(odb);
   };
 
+  const unsigned width = AbbrevWidth(repo, cfg);
   std::vector<LogEntry> entries;
   entries.reserve(max_count);
   std::unordered_set<std::string> wanted;
@@ -357,7 +501,7 @@ void AppendLog(Repo* r, const git_oid* head_target, const std::string& head_bran
 
     std::string hex(git_oid_tostr_s(&oid));
     wanted.insert(hex);
-    entries.push_back({oid, std::move(hex), ShortOid(odb, oid), std::move(summary)});
+    entries.push_back({std::move(hex), ShortOid(odb, oid, width), std::move(summary)});
   }
   if (entries.empty()) return;
 
@@ -370,12 +514,14 @@ void AppendLog(Repo* r, const git_oid* head_target, const std::string& head_bran
     if (git_reference_iterator_new(&iter, repo) == 0) {
       ON_SCOPE_EXIT(=) { git_reference_iterator_free(iter); };
       git_reference* ref = nullptr;
-      size_t peeled_tags = 0;
       while (git_reference_next(&ref, iter) == 0) {
         ON_SCOPE_EXIT(=) { git_reference_free(ref); };
-        if (git_reference_type(ref) != GIT_REFERENCE_DIRECT) continue;
         const char* name = git_reference_name(ref);
-        const git_oid* target = git_reference_target(ref);
+        git_reference* resolved = nullptr;
+        if (git_reference_type(ref) == GIT_REFERENCE_SYMBOLIC &&
+            git_reference_resolve(&resolved, ref) != 0) continue;
+        ON_SCOPE_EXIT(=) { git_reference_free(resolved); };
+        const git_oid* target = git_reference_target(resolved ? resolved : ref);
         if (!name || !target) continue;
 
         auto match_target = [&](const git_oid* commit_oid) {
@@ -392,15 +538,15 @@ void AppendLog(Repo* r, const git_oid* head_target, const std::string& head_bran
         };
 
         if (std::strncmp(name, "refs/tags/", 10) == 0) {
-          std::string direct_hex(git_oid_tostr_s(target));
-          if (wanted.count(direct_hex)) {
+          if (const git_oid* peeled = git_reference_target_peel(ref)) {
+            match_target(peeled);
+          } else if (wanted.count(git_oid_tostr_s(target))) {
             match_target(target);
-          } else if (peeled_tags < 1000) {
-            ++peeled_tags;
-            git_object* peeled = nullptr;
-            if (git_reference_peel(&peeled, ref, GIT_OBJECT_COMMIT) == 0) {
-              match_target(git_object_id(peeled));
-              git_object_free(peeled);
+          } else {
+            git_object* commit = nullptr;
+            if (git_reference_peel(&commit, ref, GIT_OBJECT_COMMIT) == 0) {
+              match_target(git_object_id(commit));
+              git_object_free(commit);
             }
           }
         } else if (std::strncmp(name, "refs/heads/", 11) == 0 ||
@@ -410,20 +556,6 @@ void AppendLog(Repo* r, const git_oid* head_target, const std::string& head_bran
       }
     }
 
-    // Merge packed tags from TagDb (libgit2 skips packed tags via GIT_OPT_DISABLE_READNG_PACKED_TAGS).
-    std::vector<std::string> packed_tags;
-    for (const LogEntry& e : entries) {
-      packed_tags.clear();
-      r->tag_db().AppendPackedTagsForCommit(e.oid, packed_tags);
-      if (packed_tags.empty()) continue;
-      auto& list = decos[e.hex];
-      for (const std::string& t : packed_tags) {
-        std::string label = "tag: " + t;
-        if (std::find(list.begin(), list.end(), label) == list.end()) {
-          list.push_back(std::move(label));
-        }
-      }
-    }
   }
 
   for (size_t i = 0; i != entries.size(); ++i) {
@@ -433,10 +565,9 @@ void AppendLog(Repo* r, const git_oid* head_target, const std::string& head_bran
     auto it = decos.find(entries[i].hex);
     if (it != decos.end()) {
       auto& list = it->second;
-      if (list.size() > 2) {
-        size_t start = (!list.empty() && list[0].rfind("HEAD", 0) == 0) ? 1 : 0;
-        std::sort(list.begin() + start, list.end());
-      }
+      // Git prepends decorations in ref iteration order (tags, remotes,
+      // local branches, each in reverse refname order). HEAD stays first.
+      std::reverse(list.begin() + (i == 0 ? 1 : 0), list.end());
       for (size_t j = 0; j != list.size(); ++j) {
         if (j) resp.AppendRaw(',');
         resp.AppendSafe(list[j]);
@@ -647,7 +778,7 @@ void ProcessRequest(const Options& opts, RepoCache& cache, Request req,
     resp.BeginField();
     if (req.submodules) {
       std::vector<SubmoduleResult> subs = ScanSubmodules(
-          opts, cache, repo, workdir, req.diff, req.diff, req.recursive_submodules);
+          opts, cache, repo, workdir, req.diff, req.diff, req.recursive_submodules, req.describe_submodules);
       for (size_t i = 0; i != subs.size(); ++i) {
         const SubmoduleResult& s = subs[i];
         if (i) resp.AppendRaw('\n');
@@ -697,7 +828,7 @@ void ProcessRequest(const Options& opts, RepoCache& cache, Request req,
   // Optional field 35: recent log entries ('\n'-separated "<short_oid>\t<decos>\t<summary>").
   if (want_log) {
     resp.BeginField();
-    AppendLog(repo, head_target, LocalBranchName(head), req.log_count, req.log_decorate, resp);
+    AppendLog(repo, cfg, head_target, LocalBranchName(head), req.log_count, req.log_decorate, resp);
   }
 
   success = true;
@@ -719,7 +850,6 @@ int GitStatus(int argc, char** argv) {
   git_libgit2_opts(GIT_OPT_ENABLE_STRICT_HASH_VERIFICATION, 0);
   git_libgit2_opts(GIT_OPT_DISABLE_INDEX_CHECKSUM_VERIFICATION, 1);
   git_libgit2_opts(GIT_OPT_DISABLE_INDEX_FILEPATH_VALIDATION, 1);
-  git_libgit2_opts(GIT_OPT_DISABLE_READNG_PACKED_TAGS, 1);
 
 #ifdef _WIN32
   if (!opts.pipe_name.empty()) {

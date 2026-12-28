@@ -92,7 +92,15 @@ class Repo {
   ~Repo();
 
   git_repository* repo() const { return repo_; }
-  TagDb& tag_db() { return tag_db_; }
+
+  // One history walk per repository. Only the submodule scanner accesses it,
+  // and duplicate Repo pointers are scanned serially.
+  struct Description {
+    std::string key;
+    std::unique_ptr<git_describe_result, decltype(&git_describe_result_free)> result{
+        nullptr, git_describe_result_free};
+  };
+  Description& description() { return description_; }
 
   // Head can be null, in which case has_staged will be false.
   IndexStats GetIndexStats(const git_oid* head, git_config* cfg, bool collect_paths = false);
@@ -160,6 +168,7 @@ class Repo {
   bool gitlinks_cached_ = false;
   std::vector<Gitlink> gitlinks_;
   TagDb tag_db_;
+  Description description_;
   // The most recent counts: ahead and behind of the upstream and the push remote.
   std::vector<CommitCount> commit_counts_;
   git_oid commit_msg_id_ = {};

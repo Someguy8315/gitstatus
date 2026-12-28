@@ -467,6 +467,22 @@ test('extended paths and submodule queries', { timeout: 60000 }, async (t) => {
   assert.equal(subs[0].unstaged, 0);
   assert.equal(subs[1].unstaged, 0);
 
+  // Only display queries walk history. Annotated ancestors outrank exact lightweight tags.
+  const sub = join(repo, 'sub');
+  git(sub, 'tag', '-a', 'release/base', '-m', 'base', 'HEAD~1');
+  git(sub, 'tag', 'exact');
+  git(sub, 'pack-refs', '--all');
+  assert.equal(parseSubs((await rawQuery(repo, '1', 'rd'))[30])[0].tag, git(sub, 'describe'));
+  git(sub, 'config', 'core.abbrev', '11');
+  assert.equal(parseSubs((await rawQuery(repo, '1', 'rd'))[30])[0].tag, git(sub, 'describe'));
+  git(sub, 'tag', '-a', 'release/tip', '-m', 'new');
+  assert.equal(parseSubs((await rawQuery(repo, '1', 'rd'))[30])[0].tag, 'release/tip');
+  git(sub, 'tag', '-d', 'release/tip');
+  assert.equal(parseSubs((await rawQuery(repo, '1', 'rd'))[30])[0].tag, git(sub, 'describe'));
+  assert.equal(parseSubs((await rawQuery(repo, '1', 'r'))[30])[0].tag, 'exact');
+  git(sub, 'checkout', '--detach', 'HEAD~2');
+  assert.equal(parseSubs((await rawQuery(repo, '1', 'sd'))[30])[0].tag, git(sub, 'describe', '--contains'));
+
   // Extended flags: branches (b), tags (t, including packed tags), stashes (h), and plain/decorated log (l/L).
   git(repo, 'branch', 'alpha');
   git(repo, 'branch', 'zeta');
@@ -500,6 +516,11 @@ test('extended paths and submodule queries', { timeout: 60000 }, async (t) => {
   assert.equal(plainLog[34].split('\n').length, 1);
   assert.equal(plainLog[34].split('\t')[1], '');
   assert.equal(plainLog[34].split('\t')[2], 'second commit');
+  git(repo, 'config', 'core.abbrev', '10');
+  git(repo, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+  git(repo, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+  const [short, refs, subject] = (await rawQuery(repo, '1', 'L1'))[34].split('\t');
+  assert.equal(`${short} (${refs.replaceAll(',', ', ')}) ${subject}`, git(repo, 'log', '--oneline', '--decorate', '-1'));
 });
 
 if (windows) {

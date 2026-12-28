@@ -96,6 +96,9 @@ Request ParseRequest(const std::string& s) {
         res.submodules = true;
         res.recursive_submodules = true;
         break;
+      case 'd':
+        res.describe_submodules = true;
+        break;
       case 'b':
         res.branches = true;
         break;

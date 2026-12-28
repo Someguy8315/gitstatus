@@ -45,8 +45,6 @@ class TagDb {
   ~TagDb();
 
   std::string TagForCommit(const git_oid& oid);
-  void AppendPackedTags(std::vector<std::string>& out);
-  void AppendPackedTagsForCommit(const git_oid& oid, std::vector<std::string>& out);
 
  private:
   void ReadLooseTags();

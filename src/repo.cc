@@ -163,6 +163,7 @@ Repo::~Repo() {
     while (untracked_cache_ == Tribool::kUnknown) cv_.wait(lock);
   }
   if (git_index_) git_index_free(git_index_);
+  description_.result.reset();
   git_repository_free(repo_);
 }
 

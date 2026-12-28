@@ -37,6 +37,7 @@ struct Request {
   bool paths = false;
   bool submodules = false;
   bool recursive_submodules = false;
+  bool describe_submodules = false;
   bool branches = false;
   bool tags = false;
   bool stashes = false;

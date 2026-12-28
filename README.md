@@ -27,6 +27,13 @@
 > fetch/repack from deleting old packs. Linux keeps these resources cached: unlinking open or
 > mapped files is allowed there, and existing readers can continue using the old inode.
 >
+> In extended queries, `sd` and `rd` request Git-style descriptions in the submodule tag
+> column (direct and recursive respectively). Plain `s` and `r` still return exact tags
+> without walking history. The `--contains` lookup searches up to 4096 first-parent
+> candidates; names involving merges or competing tags can differ from Git.
+> Log queries (`lN` and `LN`) use `core.abbrev` or estimate the width from local pack
+> headers. Clients can include `d` to require a daemon with these display changes.
+>
 > After building, run `python tests/test_index.py` to check a persistent daemon as repositories
 > change: rebases with and without index checksums, submodules, upstreams and symlinked configs.
 > `node --test tests/gitstatus.test.js` checks the protocol responses against many repository
