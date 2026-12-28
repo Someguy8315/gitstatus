@@ -462,6 +462,25 @@ std::string ShortOid(git_odb* odb, const git_oid& oid, size_t len) {
   return std::string(full, len);
 }
 
+// The first paragraph on one line, like `git log --format=%s`. git_commit_summary() also
+// collapses the indentation of continuation lines.
+std::string CommitSubject(const char* message) {
+  std::string res;
+  for (const char* line = message; line && *line;) {
+    const char* eol = std::strchr(line, '\n');
+    size_t len = eol ? eol - line : std::strlen(line);
+    while (len && std::strchr(" \t\r", line[len - 1])) --len;
+    if (len) {
+      if (!res.empty()) res += ' ';
+      res.append(line, len);
+    } else if (!res.empty()) {
+      break;
+    }
+    line = eol ? eol + 1 : nullptr;
+  }
+  return res;
+}
+
 void AppendLog(Repo* r, git_config* cfg, const git_oid* head_target, const std::string& head_branch,
                size_t max_count, bool decorate, ResponseWriter& resp) {
   git_repository* repo = r->repo();
@@ -495,8 +514,7 @@ void AppendLog(Repo* r, git_config* cfg, const git_oid* head_target, const std::
   while (entries.size() < max_count && git_revwalk_next(&oid, walk) == 0) {
     git_commit* commit = nullptr;
     if (git_commit_lookup(&commit, repo, &oid) != 0) continue;
-    const char* raw_summary = git_commit_summary(commit);
-    std::string summary = raw_summary ? raw_summary : "";
+    std::string summary = CommitSubject(git_commit_message(commit));
     git_commit_free(commit);
 
     std::string hex(git_oid_tostr_s(&oid));
@@ -505,10 +523,9 @@ void AppendLog(Repo* r, git_config* cfg, const git_oid* head_target, const std::
   }
   if (entries.empty()) return;
 
-  std::unordered_map<std::string, std::vector<std::string>> decos;
+  // Full ref names and labels by commit.
+  std::unordered_map<std::string, std::vector<std::pair<std::string, std::string>>> decos;
   if (decorate) {
-    std::string head_hex(git_oid_tostr_s(head_target));
-    decos[head_hex].push_back(head_branch.empty() ? "HEAD" : ("HEAD -> " + head_branch));
 
     git_reference_iterator* iter = nullptr;
     if (git_reference_iterator_new(&iter, repo) == 0) {
@@ -528,12 +545,11 @@ void AppendLog(Repo* r, git_config* cfg, const git_oid* head_target, const std::
           std::string hex(git_oid_tostr_s(commit_oid));
           if (!wanted.count(hex)) return;
           if (std::strncmp(name, "refs/heads/", 11) == 0) {
-            std::string b(name + 11);
-            if (b != head_branch) decos[hex].push_back(std::move(b));
+            if (head_branch != name + 11) decos[hex].emplace_back(name, name + 11);
           } else if (std::strncmp(name, "refs/tags/", 10) == 0) {
-            decos[hex].push_back(std::string("tag: ") + (name + 10));
+            decos[hex].emplace_back(name, std::string("tag: ") + (name + 10));
           } else if (std::strncmp(name, "refs/remotes/", 13) == 0) {
-            decos[hex].push_back(name + 13);
+            decos[hex].emplace_back(name, name + 13);
           }
         };
 
@@ -562,15 +578,19 @@ void AppendLog(Repo* r, git_config* cfg, const git_oid* head_target, const std::
     if (i) resp.AppendRaw('\n');
     resp.AppendSafe(entries[i].short_oid);
     resp.AppendRaw('\t');
+    // The walk starts at HEAD, which comes first.
+    bool first = !(decorate && i == 0);
+    if (!first) resp.AppendSafe(head_branch.empty() ? "HEAD" : "HEAD -> " + head_branch);
     auto it = decos.find(entries[i].hex);
     if (it != decos.end()) {
       auto& list = it->second;
-      // Git prepends decorations in ref iteration order (tags, remotes,
-      // local branches, each in reverse refname order). HEAD stays first.
-      std::reverse(list.begin() + (i == 0 ? 1 : 0), list.end());
-      for (size_t j = 0; j != list.size(); ++j) {
-        if (j) resp.AppendRaw(',');
-        resp.AppendSafe(list[j]);
+      // Git lists the other refs in reverse order of their full names. The
+      // iterator above returns all loose refs before the packed ones.
+      std::sort(list.rbegin(), list.rend());
+      for (const auto& ref : list) {
+        if (!first) resp.AppendRaw(',');
+        first = false;
+        resp.AppendSafe(ref.second);
       }
     }
     resp.AppendRaw('\t');

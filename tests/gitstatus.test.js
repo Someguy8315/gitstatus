@@ -521,6 +521,20 @@ test('extended paths and submodule queries', { timeout: 60000 }, async (t) => {
   git(repo, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
   const [short, refs, subject] = (await rawQuery(repo, '1', 'L1'))[34].split('\t');
   assert.equal(`${short} (${refs.replaceAll(',', ', ')}) ${subject}`, git(repo, 'log', '--oneline', '--decorate', '-1'));
+
+  // Git orders refs by name, whether they are packed or loose.
+  for (const name of ['heads/m-packed', 'remotes/origin/develop', 'tags/m-packed']) git(repo, 'update-ref', `refs/${name}`, 'HEAD');
+  git(repo, 'pack-refs', '--all');
+  for (const name of ['heads/a', 'heads/z', 'remotes/origin/z', 'tags/a', 'tags/z']) git(repo, 'update-ref', `refs/${name}`, 'HEAD');
+  const decorated = (await rawQuery(repo, '1', 'L2'))[34].split('\n').map(row => {
+    const [oid, names, title] = row.split('\t');
+    return `${oid} (${names.replaceAll(',', ', ')}) ${title}`;
+  });
+  assert.equal(decorated.join('\n'), git(repo, 'log', '--oneline', '--decorate', '-2'));
+
+  // Git joins a wrapped subject without collapsing its indentation.
+  git(repo, 'commit', '--allow-empty', '--cleanup=verbatim', '-m', '\n  wrapped  subject \n   second line\t\n \nbody');
+  assert.equal(`[${(await rawQuery(repo, '1', 'l1'))[34].split('\t')[2]}]`, git(repo, 'log', '-1', '--format=[%s]'));
 });
 
 if (windows) {
