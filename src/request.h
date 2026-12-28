@@ -37,6 +37,11 @@ struct Request {
   bool paths = false;
   bool submodules = false;
   bool recursive_submodules = false;
+  bool branches = false;
+  bool tags = false;
+  bool stashes = false;
+  size_t log_count = 0;
+  bool log_decorate = false;
 };
 
 Request ParseRequest(const std::string& s);

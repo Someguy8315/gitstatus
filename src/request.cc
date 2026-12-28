@@ -96,6 +96,28 @@ Request ParseRequest(const std::string& s) {
         res.submodules = true;
         res.recursive_submodules = true;
         break;
+      case 'b':
+        res.branches = true;
+        break;
+      case 't':
+        res.tags = true;
+        break;
+      case 'h':
+        res.stashes = true;
+        break;
+      case 'l':
+      case 'L': {
+        res.log_decorate = (*it == 'L');
+        size_t n = 0;
+        bool has_digits = false;
+        while (it + 1 != end && it[1] >= '0' && it[1] <= '9') {
+          ++it;
+          has_digits = true;
+          if (n < 1000) n = n * 10 + static_cast<size_t>(*it - '0');
+        }
+        res.log_count = has_digits ? std::min<size_t>(std::max<size_t>(n, 1), 200) : 20;
+        break;
+      }
       default:
         VERIFY(false) << "Malformed request flag: " << s;
     }

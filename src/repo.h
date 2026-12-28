@@ -92,6 +92,7 @@ class Repo {
   ~Repo();
 
   git_repository* repo() const { return repo_; }
+  TagDb& tag_db() { return tag_db_; }
 
   // Head can be null, in which case has_staged will be false.
   IndexStats GetIndexStats(const git_oid* head, git_config* cfg, bool collect_paths = false);

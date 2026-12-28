@@ -466,6 +466,40 @@ test('extended paths and submodule queries', { timeout: 60000 }, async (t) => {
   assert.equal(subs[0].head, movedOid);
   assert.equal(subs[0].unstaged, 0);
   assert.equal(subs[1].unstaged, 0);
+
+  // Extended flags: branches (b), tags (t, including packed tags), stashes (h), and plain/decorated log (l/L).
+  git(repo, 'branch', 'alpha');
+  git(repo, 'branch', 'zeta');
+  git(repo, 'tag', 'v0.1');
+  git(repo, 'tag', '-a', 'v0.2', '-m', 'annotated');
+  git(repo, 'pack-refs', '--all');
+  git(repo, 'tag', 'v0.3-loose');
+  writeFileSync(join(repo, 'a.txt'), 'stash-me\n');
+  git(repo, 'stash', 'push', '-m', 'saved work');
+  git(repo, 'commit', '--allow-empty', '-m', 'second commit');
+
+  const meta = await rawQuery(repo, '1', 'bthL2');
+  assert.equal(meta.length, 35);
+  assert.deepEqual(meta[31].split('\n'), ['alpha', 'main', 'side', 'zeta']);
+  assert.deepEqual(meta[32].split('\n'), ['v0.1', 'v0.2', 'v0.3-loose']);
+  assert.match(meta[33], /^stash@\{0\}: On main: saved work$/);
+  const logRows = meta[34].split('\n').map(row => row.split('\t'));
+  assert.equal(logRows.length, 2);
+  assert.equal(logRows[0][2], 'second commit');
+  assert.equal(logRows[0][1], 'HEAD -> main');
+  assert.equal(logRows[1][2], 'add submodules');
+  assert.ok(logRows[1][1].includes('tag: v0.1'));
+  assert.ok(logRows[1][1].includes('tag: v0.2'));
+  assert.ok(logRows[1][1].includes('alpha'));
+
+  const plainLog = await rawQuery(repo, '1', 'l1');
+  assert.equal(plainLog.length, 35);
+  assert.equal(plainLog[31], '');
+  assert.equal(plainLog[32], '');
+  assert.equal(plainLog[33], '');
+  assert.equal(plainLog[34].split('\n').length, 1);
+  assert.equal(plainLog[34].split('\t')[1], '');
+  assert.equal(plainLog[34].split('\t')[2], 'second commit');
 });
 
 if (windows) {

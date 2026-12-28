@@ -151,6 +151,26 @@ std::string TagDb::TagForCommit(const git_oid& oid) {
   return res;
 }
 
+void TagDb::AppendPackedTags(std::vector<std::string>& out) {
+  UpdatePack();
+  out.reserve(out.size() + name2id_.size());
+  for (const Tag* t : name2id_) {
+    if (t && t->name) out.emplace_back(t->name);
+  }
+}
+
+void TagDb::AppendPackedTagsForCommit(const git_oid& oid, std::vector<std::string>& out) {
+  UpdatePack();
+  if ((std::unique_lock<std::mutex>(mutex_), id2name_dirty_)) {
+    for (const Tag* t : name2id_) {
+      if (!memcmp(t->id.id, oid.id, GIT_OID_RAWSZ)) out.emplace_back(t->name);
+    }
+  } else {
+    auto r = std::equal_range(id2name_.begin(), id2name_.end(), oid, ById);
+    for (auto it = r.first; it != r.second; ++it) out.emplace_back((*it)->name);
+  }
+}
+
 void TagDb::ReadLooseTags() {
   loose_tags_.clear();
   loose_arena_.Reuse();

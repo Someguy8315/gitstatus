@@ -28,9 +28,11 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstring>
 #include <future>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -236,6 +238,215 @@ std::vector<SubmoduleResult> ScanSubmodules(const Options& opts, RepoCache& cach
   return results;
 }
 
+void AppendLocalBranches(git_repository* repo, ResponseWriter& resp) {
+  git_branch_iterator* iter = nullptr;
+  if (git_branch_iterator_new(&iter, repo, GIT_BRANCH_LOCAL) != 0) return;
+  ON_SCOPE_EXIT(=) { git_branch_iterator_free(iter); };
+
+  std::vector<std::string> names;
+  git_reference* ref = nullptr;
+  git_branch_t type = GIT_BRANCH_LOCAL;
+  while (git_branch_next(&ref, &type, iter) == 0) {
+    const char* name = nullptr;
+    if (git_branch_name(&name, ref) == 0 && name) names.emplace_back(name);
+    git_reference_free(ref);
+  }
+  std::sort(names.begin(), names.end());
+  for (size_t i = 0; i != names.size(); ++i) {
+    if (i) resp.AppendRaw('\n');
+    resp.AppendSafe(names[i]);
+  }
+}
+
+void AppendTags(Repo* repo, ResponseWriter& resp) {
+  std::vector<std::string> names;
+  git_strarray loose = {nullptr, 0};
+  if (git_tag_list(&loose, repo->repo()) == 0) {
+    ON_SCOPE_EXIT(&) { git_strarray_dispose(&loose); };
+    names.reserve(loose.count);
+    for (size_t i = 0; i != loose.count; ++i) {
+      if (loose.strings[i]) names.emplace_back(loose.strings[i]);
+    }
+  }
+  // libgit2 has GIT_OPT_DISABLE_READNG_PACKED_TAGS enabled; merge packed tags from TagDb.
+  repo->tag_db().AppendPackedTags(names);
+  std::sort(names.begin(), names.end());
+  names.erase(std::unique(names.begin(), names.end()), names.end());
+  for (size_t i = 0; i != names.size(); ++i) {
+    if (i) resp.AppendRaw('\n');
+    resp.AppendSafe(names[i]);
+  }
+}
+
+void AppendStashes(git_repository* repo, ResponseWriter& resp) {
+  std::vector<std::string> entries;
+  auto cb = [](size_t index, const char* message, const git_oid*, void* payload) -> int {
+    auto* out = static_cast<std::vector<std::string>*>(payload);
+    std::string line = "stash@{" + std::to_string(index) + "}: ";
+    if (message) {
+      std::string msg(message);
+      while (!msg.empty() && (msg.back() == '\n' || msg.back() == '\r')) msg.pop_back();
+      line += msg;
+    }
+    out->push_back(std::move(line));
+    return 0;
+  };
+  if (git_stash_foreach(repo, cb, &entries) != 0) return;
+  for (size_t i = 0; i != entries.size(); ++i) {
+    if (i) resp.AppendRaw('\n');
+    resp.AppendSafe(entries[i]);
+  }
+}
+
+std::string ShortOid(git_odb* odb, const git_oid& oid) {
+  char full[GIT_OID_HEXSZ + 1];
+  git_oid_tostr(full, sizeof(full), &oid);
+  size_t len = 7;
+  if (odb) {
+    git_oid found;
+    while (len < GIT_OID_HEXSZ) {
+      git_oid prefix;
+      if (git_oid_fromstrn(&prefix, full, len) != 0) break;
+      int rc = git_odb_exists_prefix(&found, odb, &prefix, len);
+      if (rc == 0) break;
+      if (rc == GIT_EAMBIGUOUS) {
+        ++len;
+        continue;
+      }
+      break;
+    }
+  }
+  return std::string(full, len);
+}
+
+void AppendLog(Repo* r, const git_oid* head_target, const std::string& head_branch,
+               size_t max_count, bool decorate, ResponseWriter& resp) {
+  git_repository* repo = r->repo();
+  if (!head_target || max_count == 0) return;
+
+  git_revwalk* walk = nullptr;
+  if (git_revwalk_new(&walk, repo) != 0) return;
+  ON_SCOPE_EXIT(=) { git_revwalk_free(walk); };
+
+  git_revwalk_sorting(walk, GIT_SORT_TOPOLOGICAL | GIT_SORT_TIME);
+  if (git_revwalk_push(walk, head_target) != 0) return;
+
+  struct LogEntry {
+    git_oid oid;
+    std::string hex;
+    std::string short_oid;
+    std::string summary;
+  };
+
+  git_odb* odb = nullptr;
+  if (git_repository_odb(&odb, repo) != 0) odb = nullptr;
+  ON_SCOPE_EXIT(=) {
+    if (odb) git_odb_free(odb);
+  };
+
+  std::vector<LogEntry> entries;
+  entries.reserve(max_count);
+  std::unordered_set<std::string> wanted;
+  git_oid oid;
+  while (entries.size() < max_count && git_revwalk_next(&oid, walk) == 0) {
+    git_commit* commit = nullptr;
+    if (git_commit_lookup(&commit, repo, &oid) != 0) continue;
+    const char* raw_summary = git_commit_summary(commit);
+    std::string summary = raw_summary ? raw_summary : "";
+    git_commit_free(commit);
+
+    std::string hex(git_oid_tostr_s(&oid));
+    wanted.insert(hex);
+    entries.push_back({oid, std::move(hex), ShortOid(odb, oid), std::move(summary)});
+  }
+  if (entries.empty()) return;
+
+  std::unordered_map<std::string, std::vector<std::string>> decos;
+  if (decorate) {
+    std::string head_hex(git_oid_tostr_s(head_target));
+    decos[head_hex].push_back(head_branch.empty() ? "HEAD" : ("HEAD -> " + head_branch));
+
+    git_reference_iterator* iter = nullptr;
+    if (git_reference_iterator_new(&iter, repo) == 0) {
+      ON_SCOPE_EXIT(=) { git_reference_iterator_free(iter); };
+      git_reference* ref = nullptr;
+      size_t peeled_tags = 0;
+      while (git_reference_next(&ref, iter) == 0) {
+        ON_SCOPE_EXIT(=) { git_reference_free(ref); };
+        if (git_reference_type(ref) != GIT_REFERENCE_DIRECT) continue;
+        const char* name = git_reference_name(ref);
+        const git_oid* target = git_reference_target(ref);
+        if (!name || !target) continue;
+
+        auto match_target = [&](const git_oid* commit_oid) {
+          std::string hex(git_oid_tostr_s(commit_oid));
+          if (!wanted.count(hex)) return;
+          if (std::strncmp(name, "refs/heads/", 11) == 0) {
+            std::string b(name + 11);
+            if (b != head_branch) decos[hex].push_back(std::move(b));
+          } else if (std::strncmp(name, "refs/tags/", 10) == 0) {
+            decos[hex].push_back(std::string("tag: ") + (name + 10));
+          } else if (std::strncmp(name, "refs/remotes/", 13) == 0) {
+            decos[hex].push_back(name + 13);
+          }
+        };
+
+        if (std::strncmp(name, "refs/tags/", 10) == 0) {
+          std::string direct_hex(git_oid_tostr_s(target));
+          if (wanted.count(direct_hex)) {
+            match_target(target);
+          } else if (peeled_tags < 1000) {
+            ++peeled_tags;
+            git_object* peeled = nullptr;
+            if (git_reference_peel(&peeled, ref, GIT_OBJECT_COMMIT) == 0) {
+              match_target(git_object_id(peeled));
+              git_object_free(peeled);
+            }
+          }
+        } else if (std::strncmp(name, "refs/heads/", 11) == 0 ||
+                   std::strncmp(name, "refs/remotes/", 13) == 0) {
+          match_target(target);
+        }
+      }
+    }
+
+    // Merge packed tags from TagDb (libgit2 skips packed tags via GIT_OPT_DISABLE_READNG_PACKED_TAGS).
+    std::vector<std::string> packed_tags;
+    for (const LogEntry& e : entries) {
+      packed_tags.clear();
+      r->tag_db().AppendPackedTagsForCommit(e.oid, packed_tags);
+      if (packed_tags.empty()) continue;
+      auto& list = decos[e.hex];
+      for (const std::string& t : packed_tags) {
+        std::string label = "tag: " + t;
+        if (std::find(list.begin(), list.end(), label) == list.end()) {
+          list.push_back(std::move(label));
+        }
+      }
+    }
+  }
+
+  for (size_t i = 0; i != entries.size(); ++i) {
+    if (i) resp.AppendRaw('\n');
+    resp.AppendSafe(entries[i].short_oid);
+    resp.AppendRaw('\t');
+    auto it = decos.find(entries[i].hex);
+    if (it != decos.end()) {
+      auto& list = it->second;
+      if (list.size() > 2) {
+        size_t start = (!list.empty() && list[0].rfind("HEAD", 0) == 0) ? 1 : 0;
+        std::sort(list.begin() + start, list.end());
+      }
+      for (size_t j = 0; j != list.size(); ++j) {
+        if (j) resp.AppendRaw(',');
+        resp.AppendSafe(list[j]);
+      }
+    }
+    resp.AppendRaw('\t');
+    resp.AppendSafe(entries[i].summary);
+  }
+}
+
 void ProcessRequest(const Options& opts, RepoCache& cache, Request req,
                     std::string* output = nullptr, bool* shutdown = nullptr) {
   Timer timer;
@@ -412,7 +623,14 @@ void ProcessRequest(const Options& opts, RepoCache& cache, Request req,
   }
 
   // Optional field 30: changed file paths ("<code> <path>", '\n'-separated).
-  if (req.paths || req.submodules) {
+  bool want_log = req.log_count > 0;
+  bool want_stashes = req.stashes || want_log;
+  bool want_tags = req.tags || want_stashes;
+  bool want_branches = req.branches || want_tags;
+  bool want_subs = req.submodules || want_branches;
+  bool want_paths = req.paths || want_subs;
+
+  if (want_paths) {
     resp.BeginField();
     if (req.paths) {
       for (size_t i = 0; i != stats.changes.size(); ++i) {
@@ -425,35 +643,61 @@ void ProcessRequest(const Options& opts, RepoCache& cache, Request req,
   }
 
   // Optional field 31: submodules ('\n'-separated lines of 11 '\t'-separated fields).
-  if (req.submodules) {
-    std::vector<SubmoduleResult> subs = ScanSubmodules(
-        opts, cache, repo, workdir, req.diff, req.diff, req.recursive_submodules);
+  if (want_subs) {
     resp.BeginField();
-    for (size_t i = 0; i != subs.size(); ++i) {
-      const SubmoduleResult& s = subs[i];
-      if (i) resp.AppendRaw('\n');
-      resp.AppendSafe(s.path);
-      resp.AppendRaw('\t');
-      resp.AppendRaw(s.state);
-      resp.AppendRaw('\t');
-      resp.AppendSafe(s.expected_oid);
-      resp.AppendRaw('\t');
-      resp.AppendSafe(s.head_oid);
-      resp.AppendRaw('\t');
-      resp.AppendSafe(s.branch);
-      resp.AppendRaw('\t');
-      resp.AppendSafe(s.tag);
-      resp.AppendRaw('\t');
-      resp.AppendSafe(s.action);
-      resp.AppendRaw('\t');
-      resp.AppendInt(s.staged);
-      resp.AppendRaw('\t');
-      resp.AppendInt(s.unstaged);
-      resp.AppendRaw('\t');
-      resp.AppendInt(s.conflicted);
-      resp.AppendRaw('\t');
-      resp.AppendInt(s.untracked);
+    if (req.submodules) {
+      std::vector<SubmoduleResult> subs = ScanSubmodules(
+          opts, cache, repo, workdir, req.diff, req.diff, req.recursive_submodules);
+      for (size_t i = 0; i != subs.size(); ++i) {
+        const SubmoduleResult& s = subs[i];
+        if (i) resp.AppendRaw('\n');
+        resp.AppendSafe(s.path);
+        resp.AppendRaw('\t');
+        resp.AppendRaw(s.state);
+        resp.AppendRaw('\t');
+        resp.AppendSafe(s.expected_oid);
+        resp.AppendRaw('\t');
+        resp.AppendSafe(s.head_oid);
+        resp.AppendRaw('\t');
+        resp.AppendSafe(s.branch);
+        resp.AppendRaw('\t');
+        resp.AppendSafe(s.tag);
+        resp.AppendRaw('\t');
+        resp.AppendSafe(s.action);
+        resp.AppendRaw('\t');
+        resp.AppendInt(s.staged);
+        resp.AppendRaw('\t');
+        resp.AppendInt(s.unstaged);
+        resp.AppendRaw('\t');
+        resp.AppendInt(s.conflicted);
+        resp.AppendRaw('\t');
+        resp.AppendInt(s.untracked);
+      }
     }
+  }
+
+  // Optional field 32: local branches ('\n'-separated, sorted).
+  if (want_branches) {
+    resp.BeginField();
+    if (req.branches) AppendLocalBranches(repo->repo(), resp);
+  }
+
+  // Optional field 33: tags ('\n'-separated, sorted).
+  if (want_tags) {
+    resp.BeginField();
+    if (req.tags) AppendTags(repo, resp);
+  }
+
+  // Optional field 34: stashes ('\n'-separated "stash@{i}: <msg>").
+  if (want_stashes) {
+    resp.BeginField();
+    if (req.stashes) AppendStashes(repo->repo(), resp);
+  }
+
+  // Optional field 35: recent log entries ('\n'-separated "<short_oid>\t<decos>\t<summary>").
+  if (want_log) {
+    resp.BeginField();
+    AppendLog(repo, head_target, LocalBranchName(head), req.log_count, req.log_decorate, resp);
   }
 
   success = true;
