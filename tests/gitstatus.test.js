@@ -449,7 +449,7 @@ test('extended paths and submodule queries', { timeout: 60000 }, async (t) => {
   subs = parseSubs(rec[30]);
   assert.deepEqual(subs.map(s => s.path), ['sub', 'sub/inner', 'uninit']);
   assert.equal(subs[0].state, '=');
-  assert.equal(subs[0].unstaged, 1);
+  assert.equal(subs[0].unstaged, 2); // s.txt and inner
   assert.equal(subs[0].untracked, 1);
   assert.equal(subs[1].state, '=');
   assert.equal(subs[1].expected, nestedOid);
@@ -563,6 +563,73 @@ test('extended paths and submodule queries', { timeout: 60000 }, async (t) => {
   for (let i = 0; i < 2; ++i) assert.equal((await subjects()).length, 2);
   git(shallow, 'fetch', '-q', '--unshallow');
   for (let i = 0; i < 2; ++i) assert.equal((await subjects()).length, Number(git(shallow, 'rev-list', '--count', 'HEAD')));
+});
+
+test('nested submodule changes and hints for clients', { timeout: 60000 }, (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'gitstatus-hints-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const env = { ...process.env, HOME: root, USERPROFILE: root, XDG_CONFIG_HOME: root,
+    GIT_CONFIG_NOSYSTEM: '1', GIT_ALLOW_PROTOCOL: 'file',
+    GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.com',
+    GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.com' };
+  for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_CONFIG_GLOBAL']) delete env[key];
+  const git = (dir, ...args) => execFileSync('git', ['-C', join(root, dir), ...args], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  const put = (path, text) => writeFileSync(join(root, path), text);
+  for (const name of ['leaf', 'middle', 'other', 'top']) {
+    mkdirSync(join(root, name));
+    git(name, 'init', '-q', '-b', 'main');
+    put(`${name}/file`, 'one\n');
+    git(name, 'add', 'file');
+    git(name, 'commit', '-qm', 'one');
+  }
+  git('middle', 'submodule', '--quiet', 'add', '--name', 'shared', join(root, 'leaf'), 'leaf');
+  git('middle', 'commit', '-qm', 'leaf');
+  git('top', 'submodule', '--quiet', 'add', '--name', 'mid', join(root, 'middle'), 'middle');
+  git('top', 'submodule', '--quiet', 'add', '--name', 'shared', join(root, 'other'), 'other');
+  git('top', 'submodule', '--quiet', 'update', '--init', '--recursive');
+  git('top', 'commit', '-qm', 'submodules');
+  // Returns the changed, conflicted and untracked counts of each submodule, clean names and settings.
+  const query = (flags, diff = '0') => {
+    const out = execFileSync(binary, ['-s', '-1', '-u', '-1', '-c', '-1', '-d', '-1', '-t', '4'],
+      { env, encoding: 'utf8', input: `x\x1f${join(root, 'top')}\x1f${diff}\x1f${flags}\x1e`, stdio: ['pipe', 'pipe', 'ignore'] });
+    const f = out.slice(0, -1).split('\x1f');
+    const subs = Object.fromEntries((f[30] || '').split('\n').filter(Boolean).map(l => l.split('\t'))
+      .map(c => [c[0], [c[1], ...c.slice(7)].join('')]));
+    return { count: f.length, subs, clean: (f[35] || '').split('\n').filter(Boolean).sort(), settings: (f[36] || '').split('\n').filter(Boolean) };
+  };
+
+  let r = query('rc');
+  assert.equal(r.count, 37);
+  assert.deepEqual(r.subs, { middle: '=0000', 'middle/leaf': '=0000', other: '=0000' });
+  assert.deepEqual(r.clean, ['mid', 'shared']);
+  assert.deepEqual(r.settings, []);
+  // An untracked file two levels down is untracked content of both submodules. The name `shared` also
+  // means the leaf, which Git has to look at.
+  put('top/middle/leaf/new', 'new\n');
+  r = query('sc');
+  assert.deepEqual(r.subs, { middle: '=0001', other: '=0000' });
+  assert.deepEqual(r.clean, []);
+  assert.equal(git('top', 'status', '--short'), ' ? middle\n');
+  rmSync(join(root, 'top/middle/leaf/new'));
+  put('top/middle/leaf/file', 'two\n');
+  assert.deepEqual(query('s').subs, { middle: '=0100', other: '=0000' });
+  assert.equal(git('top', 'status', '--short'), ' m middle\n');
+  assert.deepEqual(query('r').subs, { middle: '=0100', 'middle/leaf': '=0100', other: '=0000' });
+  assert.deepEqual(query('s', '1').subs, { middle: '=0000', other: '=0000' });
+  git('top/middle/leaf', 'commit', '-qam', 'two');
+  assert.deepEqual(query('s').subs, { middle: '=0100', other: '=0000' });
+
+  // Settings from any file, but not the defaults that `git submodule init` writes.
+  git('top/middle', 'submodule', '--quiet', 'update');
+  put('.gitconfig', '[status]\n\tshowUntrackedFiles = no\n[alias]\n\ts = status\n[user]\n\tname = x\n');
+  git('top', 'config', '-f', '.gitmodules', 'submodule.mid.ignore', 'untracked');
+  r = query('c');
+  assert.deepEqual(r.clean, ['shared']);
+  assert.deepEqual(r.settings, ['alias.s=status', 'status.showuntrackedfiles=no', 'submodule.mid.ignore=untracked']);
+  git('top', 'config', 'diff.ignoreSubmodules', 'none');
+  r = query('c', '1');
+  assert.deepEqual(r.clean, []);
+  assert.ok(r.settings.includes('diff.ignoresubmodules=none'));
 });
 
 test('pipe server lifecycle and concurrency', { timeout: 60000 }, async (t) => {

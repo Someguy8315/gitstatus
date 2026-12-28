@@ -35,6 +35,10 @@
 > column (direct and recursive respectively). Plain `s` and `r` still return exact tags
 > without walking history. The `--contains` lookup searches up to 4096 first-parent
 > candidates; names involving merges or competing tags can differ from Git.
+> Changes in a nested submodule count as changes in the submodules around it, as in Git. With `c`,
+> field 36 lists the names of submodules without changes, for which a client can pass
+> `-c submodule.<name>.ignore=dirty` to save Git a look at each, and field 37 lists the settings
+> that affect the output of common commands. These need v1.9.0.
 > Log queries (`lN` and `LN`) use `core.abbrev` or estimate the width from local pack
 > headers. Clients can include `d` to require a daemon with these display changes.
 >

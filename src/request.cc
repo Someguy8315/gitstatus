@@ -108,6 +108,9 @@ Request ParseRequest(const std::string& s) {
       case 'h':
         res.stashes = true;
         break;
+      case 'c':
+        res.hints = true;
+        break;
       case 'l':
       case 'L': {
         res.log_decorate = (*it == 'L');

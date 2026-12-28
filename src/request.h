@@ -43,6 +43,7 @@ struct Request {
   bool stashes = false;
   size_t log_count = 0;
   bool log_decorate = false;
+  bool hints = false;
 };
 
 Request ParseRequest(const std::string& s);

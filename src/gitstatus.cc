@@ -33,6 +33,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <future>
 #include <memory>
 #include <string>
@@ -93,6 +94,7 @@ struct SubmoduleResult {
   size_t unstaged = 0;
   size_t conflicted = 0;
   size_t untracked = 0;
+  bool nested = false;  // Set only by scans for changes.
 };
 
 struct SubmoduleTask {
@@ -391,13 +393,39 @@ SubmoduleResult ScanSubmodule(const SubmoduleTask& task, bool diff, bool describ
   return res;
 }
 
+// Counts each changed nested submodule as a change of the submodule around it, like Git: only
+// untracked files stay untracked content. The results are sorted by path.
+void PropagateChanges(std::vector<SubmoduleResult>& results) {
+  std::unordered_map<std::string, size_t> index;
+  for (size_t i = 0; i != results.size(); ++i) index[results[i].path] = i;
+  for (size_t i = results.size(); i--;) {
+    SubmoduleResult& child = results[i];
+    std::string path = child.path;
+    for (size_t slash; (slash = path.rfind('/')) != std::string::npos;) {
+      path.resize(slash);
+      auto it = index.find(path);
+      if (it == index.end()) continue;
+      child.nested = true;
+      if (child.state == '-') break;
+      SubmoduleResult& parent = results[it->second];
+      // The scan of the parent has already counted another commit.
+      if (child.state == '=' && (child.staged || child.unstaged || child.conflicted)) {
+        ++parent.unstaged;
+      }
+      if (child.untracked) ++parent.untracked;
+      break;
+    }
+  }
+}
+
+// Scans for changes include nested submodules even if not `recursive`.
 std::vector<SubmoduleResult> ScanSubmodules(const Options& opts, RepoCache& cache, Repo* root,
                                             StringView root_workdir, bool root_refreshed,
                                             bool diff, bool recursive, bool describe) {
   std::vector<SubmoduleTask> tasks;
   ThreadPool* pool = opts.num_threads > 1 ? SubmoduleThreadPool(opts.num_threads) : nullptr;
   CollectSubmoduleTasks(cache, pool, root, std::string(root_workdir.ptr, root_workdir.len),
-                        root_refreshed, recursive, tasks);
+                        root_refreshed, recursive || diff, tasks);
 
   std::vector<SubmoduleResult> results(tasks.size());
   size_t initialized = 0;
@@ -429,7 +457,120 @@ std::vector<SubmoduleResult> ScanSubmodules(const Options& opts, RepoCache& cach
 
   std::sort(results.begin(), results.end(),
             [](const SubmoduleResult& a, const SubmoduleResult& b) { return a.path < b.path; });
+  if (diff) PropagateChanges(results);
   return results;
+}
+
+using ConfigMap = std::map<std::string, std::string>;
+
+ConfigMap ReadConfig(git_config* cfg, const char* regexp) {
+  ConfigMap res;
+  git_config_iterator* iter = nullptr;
+  if (git_config_iterator_glob_new(&iter, cfg, regexp)) return res;
+  ON_SCOPE_EXIT(=) { git_config_iterator_free(iter); };
+  git_config_entry* entry = nullptr;
+  while (!git_config_next(&entry, iter)) res[entry->name] = entry->value ? entry->value : "true";
+  return res;
+}
+
+// The settings in .gitmodules of the repository in the directory.
+ConfigMap ReadGitmodules(const std::string& dir) {
+  git_config* cfg = nullptr;
+  if (git_config_open_ondisk(&cfg, (dir + "/.gitmodules").c_str())) return {};
+  ON_SCOPE_EXIT(=) { git_config_free(cfg); };
+  return ReadConfig(cfg, "^submodule\\..*\\.(path|ignore)$");
+}
+
+// If the setting is submodule.<name>.<suffix>, returns true and sets the name.
+bool SubmoduleName(const std::string& key, const char* suffix, std::string& name) {
+  constexpr size_t kPrefix = 10;  // "submodule."
+  size_t len = std::strlen(suffix);
+  if (key.size() <= kPrefix + len || key.compare(0, kPrefix, "submodule.") ||
+      key.compare(key.size() - len, len, suffix)) {
+    return false;
+  }
+  name = key.substr(kPrefix, key.size() - kPrefix - len);
+  return true;
+}
+
+// Appends two fields that let clients run Git faster, or print its output themselves:
+//
+//   - The names of the submodules without changed files. For these, submodule.<name>.ignore=dirty
+//     saves Git a look without changing its output.
+//   - The "<key>=<value>" settings that affect the output of common commands or what
+//     `git submodule update` does.
+void AppendHints(git_config* cfg, const std::string& workdir,
+                 const std::vector<SubmoduleResult>& subs, ResponseWriter& resp) {
+  ConfigMap settings = ReadConfig(
+      cfg,
+      "^(status|color|column|log|advice)\\."
+      "|^(alias\\.(s|su|sf)|branch\\.sort|tag\\.sort|format\\.pretty|i18n\\.logoutputencoding)$"
+      "|^diff\\.(ignoresubmodules|relative|orderfile)$"
+      "|^submodule\\.(.*\\.)?(active|ignore|update)$");
+  std::string name;
+  for (auto it = settings.begin(); it != settings.end();) {
+    // `git submodule init` writes these defaults for every submodule.
+    bool is_default = (SubmoduleName(it->first, ".active", name) && it->second == "true") ||
+                      (SubmoduleName(it->first, ".update", name) && it->second == "checkout");
+    it = is_default ? settings.erase(it) : std::next(it);
+  }
+
+  std::unordered_map<std::string, std::string> names;  // By path
+  std::unordered_set<std::string> excluded;
+  auto exclude_ignored = [&](const ConfigMap& config) {
+    for (const auto& kv : config) {
+      if (!SubmoduleName(kv.first, ".ignore", name)) continue;
+      excluded.insert(name);
+      settings.insert(kv);
+    }
+  };
+  exclude_ignored(ConfigMap(settings));
+  ConfigMap gitmodules = ReadGitmodules(workdir);
+  exclude_ignored(gitmodules);
+  for (const auto& kv : gitmodules) {
+    if (SubmoduleName(kv.first, ".path", name)) names[kv.second] = name;
+  }
+
+  auto is_clean = [](const SubmoduleResult& s) {
+    return (s.state == '=' || s.state == '+') && !s.head_oid.empty() &&
+           !(s.staged || s.unstaged || s.conflicted || s.untracked);
+  };
+  // Git also applies the settings inside the submodules that it looks at, where a name can mean
+  // another submodule.
+  for (const SubmoduleResult& s : subs) {
+    if (s.state == '-' || is_clean(s)) continue;
+    ConfigMap nested = ReadGitmodules(workdir + "/" + s.path);
+    exclude_ignored(nested);
+    for (const auto& kv : nested) {
+      if (SubmoduleName(kv.first, ".path", name)) excluded.insert(name);
+    }
+  }
+
+  resp.BeginField();
+  bool first = true;
+  if (!settings.count("diff.ignoresubmodules")) {
+    for (const SubmoduleResult& s : subs) {
+      auto it = names.find(s.path);
+      if (it == names.end() || !is_clean(s) || excluded.count(it->second)) continue;
+      // Keep to names that fit on a command line as they are.
+      bool plain = std::all_of(it->second.begin(), it->second.end(), [](unsigned char c) {
+        return c >= ' ' && c < 127 && !std::strchr("=\"'\\", c);
+      });
+      if (!plain) continue;
+      if (!first) resp.AppendRaw('\n');
+      first = false;
+      resp.AppendSafe(it->second);
+    }
+  }
+  resp.BeginField();
+  first = true;
+  for (const auto& kv : settings) {
+    if (!first) resp.AppendRaw('\n');
+    first = false;
+    resp.AppendSafe(kv.first);
+    resp.AppendRaw('=');
+    resp.AppendSafe(kv.second);
+  }
 }
 
 void AppendLocalBranches(git_repository* repo, ResponseWriter& resp) {
@@ -822,7 +963,7 @@ void ProcessRequest(const Options& opts, RepoCache& cache, Request req,
   }
 
   // Optional field 30: changed file paths ("<code> <path>", '\n'-separated).
-  bool want_log = req.log_count > 0;
+  bool want_log = req.log_count > 0 || req.hints;
   bool want_stashes = req.stashes || want_log;
   bool want_tags = req.tags || want_stashes;
   bool want_branches = req.branches || want_tags;
@@ -842,14 +983,19 @@ void ProcessRequest(const Options& opts, RepoCache& cache, Request req,
   }
 
   // Optional field 31: submodules ('\n'-separated lines of 11 '\t'-separated fields).
+  std::vector<SubmoduleResult> subs;
+  if (req.submodules || (req.hints && req.diff)) {
+    subs = ScanSubmodules(opts, cache, repo, workdir, req.diff, req.diff,
+                          req.recursive_submodules, req.describe_submodules);
+  }
   if (want_subs) {
     resp.BeginField();
     if (req.submodules) {
-      std::vector<SubmoduleResult> subs = ScanSubmodules(
-          opts, cache, repo, workdir, req.diff, req.diff, req.recursive_submodules, req.describe_submodules);
-      for (size_t i = 0; i != subs.size(); ++i) {
-        const SubmoduleResult& s = subs[i];
-        if (i) resp.AppendRaw('\n');
+      bool first = true;
+      for (const SubmoduleResult& s : subs) {
+        if (s.nested && !req.recursive_submodules) continue;
+        if (!first) resp.AppendRaw('\n');
+        first = false;
         resp.AppendSafe(s.path);
         resp.AppendRaw('\t');
         resp.AppendRaw(s.state);
@@ -896,7 +1042,14 @@ void ProcessRequest(const Options& opts, RepoCache& cache, Request req,
   // Optional field 35: recent log entries ('\n'-separated "<short_oid>\t<decos>\t<summary>").
   if (want_log) {
     resp.BeginField();
-    AppendLog(repo, cfg, head_target, LocalBranchName(head), req.log_count, req.log_decorate, resp);
+    if (req.log_count) {
+      AppendLog(repo, cfg, head_target, LocalBranchName(head), req.log_count, req.log_decorate, resp);
+    }
+  }
+
+  // Optional fields 36 and 37.
+  if (req.hints) {
+    AppendHints(cfg, std::string(workdir.ptr, workdir.len), req.diff ? subs : decltype(subs)(), resp);
   }
 
   success = true;
