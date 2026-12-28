@@ -28,9 +28,11 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <future>
 #include <memory>
 #include <string>
@@ -109,35 +111,84 @@ ThreadPool* SubmoduleThreadPool(size_t num_threads) {
   return pool.get();
 }
 
-void CollectSubmoduleTasks(RepoCache& cache, Repo* parent, const std::string& parent_workdir,
-                           const std::string& prefix, bool parent_refreshed, bool recursive,
-                           int depth, std::unordered_set<Repo*>& visited,
+// Calls f(0), ..., f(n - 1), concurrently if there is a pool. Rethrows an error from any of them.
+void ParallelFor(ThreadPool* pool, size_t n, const std::function<void(size_t)>& f) {
+  if (!pool || n < 2) {
+    for (size_t i = 0; i != n; ++i) f(i);
+    return;
+  }
+  std::atomic<size_t> next{0};
+  std::atomic<bool> error{false};
+  for (size_t t = std::min(n, pool->num_threads()); t; --t) {
+    pool->Schedule([&] {
+      try {
+        for (size_t i; (i = next++) < n;) f(i);
+      } catch (const Exception&) {
+        error = true;
+      }
+    });
+  }
+  pool->Wait();
+  if (error) throw Exception();
+}
+
+// Appends the submodules of `root`, one nesting level at a time.
+void CollectSubmoduleTasks(RepoCache& cache, ThreadPool* pool, Repo* root,
+                           const std::string& root_workdir, bool root_refreshed, bool recursive,
                            std::vector<SubmoduleTask>& out) {
   constexpr int kMaxSubmoduleDepth = 16;
-  const std::vector<Gitlink>& links = parent->GetGitlinks(!parent_refreshed);
-  // Never report a truncated recursive query as a complete, clean tree.
-  VERIFY(depth < kMaxSubmoduleDepth || links.empty()) << "Submodule nesting limit exceeded";
-  for (const Gitlink& link : links) {
-    std::string rel = prefix.empty() ? link.path : prefix + "/" + link.path;
-    std::string sub_dir = parent_workdir + "/" + link.path;
-    Repo* sub_repo = nullptr;
-    if (DotGitExists(sub_dir)) {
+  struct Parent {
+    Repo* repo;
+    std::string workdir;
+    std::string prefix;
+  };
+  struct Child {
+    const Parent* parent;
+    const Gitlink* link;
+    RepoCache::Found found;
+  };
+  std::unordered_set<Repo*> visited = {root};
+  std::vector<Parent> parents = {{root, root_workdir, ""}};
+  for (int depth = 0; !parents.empty(); ++depth) {
+    std::vector<const std::vector<Gitlink>*> links(parents.size());
+    ParallelFor(pool, parents.size(), [&](size_t i) {
+      links[i] = &parents[i].repo->GetGitlinks(depth || !root_refreshed);
+    });
+    std::vector<Child> children;
+    for (size_t i = 0; i != parents.size(); ++i) {
+      for (const Gitlink& link : *links[i]) children.push_back({&parents[i], &link, {}});
+    }
+    // Never report a truncated recursive query as a complete, clean tree.
+    VERIFY(depth < kMaxSubmoduleDepth || children.empty()) << "Submodule nesting limit exceeded";
+
+    ParallelFor(pool, children.size(), [&](size_t i) {
+      std::string dir = children[i].parent->workdir + "/" + children[i].link->path;
+      if (!DotGitExists(dir)) return;
       try {
-        Repo* opened = cache.Open(sub_dir, false);
-        if (opened && opened != parent) sub_repo = opened;
+        children[i].found = cache.Find(dir, false);
       } catch (const Exception&) {
-        sub_repo = nullptr;
       }
-    }
-    out.push_back({rel, link.oid, link.conflicted, sub_repo});
-    if (recursive && sub_repo && visited.insert(sub_repo).second) {
-      StringView sub_wd(git_repository_workdir(sub_repo->repo()));
-      if (sub_wd.len > 1 && sub_wd.ptr[sub_wd.len - 1] == '/') --sub_wd.len;
-      if (sub_wd.len > 0) {
-        CollectSubmoduleTasks(cache, sub_repo, std::string(sub_wd.ptr, sub_wd.len), rel, false,
-                              true, depth + 1, visited, out);
+    });
+
+    std::vector<Parent> next;
+    for (Child& child : children) {
+      const Parent& parent = *child.parent;
+      Repo* repo = nullptr;
+      try {
+        repo = cache.Add(std::move(child.found));
+      } catch (const Exception&) {
       }
+      if (repo == parent.repo) repo = nullptr;
+      std::string path =
+          parent.prefix.empty() ? child.link->path : parent.prefix + "/" + child.link->path;
+      if (recursive && repo && visited.insert(repo).second) {
+        StringView workdir(git_repository_workdir(repo->repo()));
+        if (workdir.len > 1 && workdir.ptr[workdir.len - 1] == '/') --workdir.len;
+        if (workdir.len) next.push_back({repo, std::string(workdir.ptr, workdir.len), path});
+      }
+      out.push_back({std::move(path), child.link->oid, child.link->conflicted, repo});
     }
+    parents = std::move(next);
   }
 }
 
@@ -224,7 +275,7 @@ std::string ContainingTag(git_repository* repo, const git_oid* target) {
 std::string DescriptionKey(git_repository* repo, const git_oid* oid) {
   if (git_repository_is_shallow(repo)) return {};
   git_reference_iterator* iter = nullptr;
-  if (git_reference_iterator_new(&iter, repo)) return {};
+  if (git_reference_iterator_glob_new(&iter, repo, "refs/tags/*")) return {};
   ON_SCOPE_EXIT(=) { git_reference_iterator_free(iter); };
   std::string key(git_oid_tostr_s(oid));
   git_reference* ref = nullptr;
@@ -232,7 +283,6 @@ std::string DescriptionKey(git_repository* repo, const git_oid* oid) {
   while (!(rc = git_reference_next(&ref, iter))) {
     ON_SCOPE_EXIT(=) { git_reference_free(ref); };
     const char* name = git_reference_name(ref);
-    if (std::strncmp(name, "refs/tags/", 10)) continue;
     const git_oid* target = git_reference_target(ref);
     if (!target) return {};
     key.append(name + 10).push_back('\0');
@@ -345,10 +395,9 @@ std::vector<SubmoduleResult> ScanSubmodules(const Options& opts, RepoCache& cach
                                             StringView root_workdir, bool root_refreshed,
                                             bool diff, bool recursive, bool describe) {
   std::vector<SubmoduleTask> tasks;
-  std::unordered_set<Repo*> visited;
-  visited.insert(root);
-  CollectSubmoduleTasks(cache, root, std::string(root_workdir.ptr, root_workdir.len), "",
-                        root_refreshed, recursive, 0, visited, tasks);
+  ThreadPool* pool = opts.num_threads > 1 ? SubmoduleThreadPool(opts.num_threads) : nullptr;
+  CollectSubmoduleTasks(cache, pool, root, std::string(root_workdir.ptr, root_workdir.len),
+                        root_refreshed, recursive, tasks);
 
   std::vector<SubmoduleResult> results(tasks.size());
   size_t initialized = 0;
@@ -356,14 +405,13 @@ std::vector<SubmoduleResult> ScanSubmodules(const Options& opts, RepoCache& cach
     if (t.repo) ++initialized;
   }
 
-  if (initialized <= 1 || opts.num_threads <= 1) {
+  if (initialized <= 1 || !pool) {
     for (size_t i = 0; i != tasks.size(); ++i) {
       results[i] = ScanSubmodule(tasks[i], diff, describe);
     }
   } else {
     // Use a separate outer pool so inner GlobalThreadPool() calls in GetIndexStats/GetTagName
     // can never deadlock. Run duplicate Repo* pointers (if any) serially.
-    ThreadPool* pool = SubmoduleThreadPool(opts.num_threads);
     std::unordered_set<Repo*> scheduled_repos;
     std::vector<size_t> serial_indices;
     for (size_t i = 0; i != tasks.size(); ++i) {

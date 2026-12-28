@@ -1,5 +1,6 @@
 // End-to-end tests for the daemon protocol. Run after ./build -w (or the Windows CMake build) with:
 // node --test tests/gitstatus.test.js
+import { pathToFileURL } from 'node:url';
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -535,6 +536,14 @@ test('extended paths and submodule queries', { timeout: 60000 }, async (t) => {
   // Git joins a wrapped subject without collapsing its indentation.
   git(repo, 'commit', '--allow-empty', '--cleanup=verbatim', '-m', '\n  wrapped  subject \n   second line\t\n \nbody');
   assert.equal(`[${(await rawQuery(repo, '1', 'l1'))[34].split('\t')[2]}]`, git(repo, 'log', '-1', '--format=[%s]'));
+
+  // Commits cached while the repository was shallow must not hide the history fetched later.
+  const shallow = join(root, 'shallow-log');
+  git(root, 'clone', '-q', '--depth=2', pathToFileURL(repo).href, shallow);
+  const subjects = async () => (await rawQuery(shallow, '1', 'l50'))[34].split('\n').map(row => row.split('\t')[2]);
+  for (let i = 0; i < 2; ++i) assert.equal((await subjects()).length, 2);
+  git(shallow, 'fetch', '-q', '--unshallow');
+  for (let i = 0; i < 2; ++i) assert.equal((await subjects()).length, Number(git(shallow, 'rev-list', '--count', 'HEAD')));
 });
 
 if (windows) {

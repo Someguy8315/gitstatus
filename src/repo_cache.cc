@@ -91,16 +91,31 @@ std::string DirName(std::string path) {
 
 }  // namespace
 
-Repo* RepoCache::Open(const std::string& dir, bool from_dotgit) {
-  if (!IsAbsolute(dir)) return nullptr;
+RepoCache::Found RepoCache::Find(const std::string& dir, bool from_dotgit) const {
+  Found res;
+  if (!IsAbsolute(dir)) return res;
+  res.dir = dir;
+  res.from_dotgit = from_dotgit;
 
-  std::string gitdir, workdir;
-  GitDirs(dir.c_str(), from_dotgit, gitdir, workdir);
+  std::string workdir;
+  GitDirs(dir.c_str(), from_dotgit, res.gitdir, workdir);
+  if (res.gitdir.empty() || cache_.count(res.gitdir)) return res;
+
+  // Opening from gitdir is faster but we cannot use it when gitdir came from a .git file.
+  res.repo.reset(DirName(res.gitdir) == workdir ? OpenRepo(res.gitdir, true)
+                                                : OpenRepo(dir, from_dotgit));
+  return res;
+}
+
+Repo* RepoCache::Add(Found found) {
+  const std::string& dir = found.dir;
+  const std::string& gitdir = found.gitdir;
+  if (dir.empty()) return nullptr;
   if (gitdir.empty()) {
     // This isn't quite correct because of differences in canonicalization, .git files and GIT_DIR.
     // A proper solution would require tracking the "discovery dir" for every repository and
     // performing path canonicalization.
-    if (from_dotgit) {
+    if (found.from_dotgit) {
       Erase(cache_.find(dir.back() == '/' ? dir : dir + '/'));
     } else {
       std::string path = dir;
@@ -120,15 +135,9 @@ Repo* RepoCache::Open(const std::string& dir, bool from_dotgit) {
     return it->second.get();
   }
 
-  // Opening from gitdir is faster but we cannot use it when gitdir came from a .git file.
-  git_repository* repo =
-      DirName(gitdir) == workdir ? OpenRepo(gitdir, true) : OpenRepo(dir, from_dotgit);
-  if (!repo) return nullptr;
-  ON_SCOPE_EXIT(&) {
-    if (repo) git_repository_free(repo);
-  };
-  if (git_repository_is_bare(repo)) return nullptr;
-  workdir = git_repository_workdir(repo) ?: "";
+  git_repository* repo = found.repo.get();
+  if (!repo || git_repository_is_bare(repo)) return nullptr;
+  std::string workdir = git_repository_workdir(repo) ?: "";
   if (workdir.empty()) return nullptr;
   VERIFY(IsAbsolute(workdir) && workdir.back() == '/') << Print(workdir);
 
@@ -150,7 +159,7 @@ Repo* RepoCache::Open(const std::string& dir, bool from_dotgit) {
     VERIFY(!git_repository_refdb(&refdb, repo)) << GitError();
     git_refdb_free(refdb);
 
-    elem = std::make_unique<Entry>(std::exchange(repo, nullptr), lim_);
+    elem = std::make_unique<Entry>(found.repo.release(), lim_);
   }
   elem->lru = lru_.insert({Clock::now(), x.first});
   return elem.get();

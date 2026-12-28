@@ -35,7 +35,21 @@ namespace gitstatus {
 class RepoCache {
  public:
   explicit RepoCache(Limits lim) : lim_(std::move(lim)) {}
-  Repo* Open(const std::string& dir, bool from_dotgit);
+  // A repository that has been located, and opened unless it was in the cache.
+  struct Found {
+    std::string dir;
+    bool from_dotgit = false;
+    std::string gitdir;
+    std::unique_ptr<git_repository, void (*)(git_repository*)> repo{nullptr, git_repository_free};
+  };
+
+  Repo* Open(const std::string& dir, bool from_dotgit) { return Add(Find(dir, from_dotgit)); }
+
+  // The slow part of Open(). Can be called concurrently with itself but not with other methods.
+  Found Find(const std::string& dir, bool from_dotgit) const;
+  // Returns null if there is no repository with a working directory.
+  Repo* Add(Found found);
+
   void Free(Time cutoff);
 
  private:
