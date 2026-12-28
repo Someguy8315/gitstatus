@@ -2,8 +2,10 @@
 // node --test tests/gitstatus.test.js
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync } from 'node:fs';
+import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { resolve, join } from 'node:path';
 import { test } from 'node:test';
@@ -276,5 +278,301 @@ for (const threads of [1, 8]) {
     put('skip-hash-2');
     git('add', 'skip-hash-2');
     await query(repo, { staged: 2, stagedNew: 2 });
+  });
+}
+
+test('extended paths and submodule queries', { timeout: 60000 }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'gitstatus-ext-'));
+  const env = { ...process.env, HOME: root, XDG_CONFIG_HOME: root,
+    GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.com',
+    GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.com' };
+  for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR']) delete env[key];
+  const repo = join(root, 'repo');
+  mkdirSync(repo);
+  const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args],
+    { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+
+  const daemon = spawn(binary, ['-t', '4', '-s', '-1', '-u', '-1', '-c', '-1', '-d', '-1'], { env });
+  let log = '';
+  let buffer = '';
+  let pending;
+  daemon.stderr.on('data', data => { log += data; });
+  daemon.stdout.on('data', data => {
+    buffer += data;
+    const end = buffer.indexOf('\x1e');
+    if (end < 0) return;
+    const record = buffer.slice(0, end).split('\x1f');
+    buffer = buffer.slice(end + 1);
+    const waiter = pending;
+    pending = undefined;
+    waiter?.resolve(record);
+  });
+  daemon.on('exit', code => pending?.reject(new Error(`daemon exited ${code}\n${log}`)));
+  daemon.on('error', error => pending?.reject(error));
+  t.after(async () => {
+    if (daemon.exitCode === null) {
+      const exited = once(daemon, 'exit');
+      daemon.stdin.end();
+      await exited;
+    }
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  let serial = 0;
+  const rawQuery = (dir, nodiff = '0', flags = '') => {
+    const id = String(++serial);
+    const msg = flags ? `${id}\x1f${dir}\x1f${nodiff}\x1f${flags}\x1e` : `${id}\x1f${dir}\x1f${nodiff}\x1e`;
+    return new Promise((resolvePromise, reject) => {
+      const timer = setTimeout(() => reject(new Error(`query timed out\n${log}`)), 10000);
+      pending = {
+        resolve: rec => { clearTimeout(timer); assert.equal(rec[0], id); resolvePromise(rec); },
+        reject: err => { clearTimeout(timer); reject(err); },
+      };
+      daemon.stdin.write(msg);
+    });
+  };
+  const parseSubs = (field) => field ? field.split('\n').map(line => {
+    const [path, state, expected, head, branch, tag, action, staged, unstaged, conflicted, untracked] = line.split('\t');
+    return { path, state, expected, head, branch, tag, action,
+      staged: Number(staged), unstaged: Number(unstaged), conflicted: Number(conflicted), untracked: Number(untracked) };
+  }) : [];
+
+  // Unborn repo with staged file.
+  git(repo, 'init', '-b', 'main');
+  writeFileSync(join(repo, 'a.txt'), 'a\n');
+  git(repo, 'add', 'a.txt');
+  let rec = await rawQuery(repo, '0', 'p');
+  assert.equal(rec.length, 30);
+  assert.equal(rec[29], 'SA a.txt');
+  git(repo, 'commit', '-m', 'init');
+
+  // Staged add/modify/delete, unstaged modify/delete, untracked, and simultaneous staged+unstaged.
+  writeFileSync(join(repo, 'b.txt'), 'b\n');
+  writeFileSync(join(repo, 'c.txt'), 'c\n');
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-m', 'more');
+
+  writeFileSync(join(repo, 'a.txt'), 'a-staged\n');
+  git(repo, 'add', 'a.txt');
+  writeFileSync(join(repo, 'a.txt'), 'a-unstaged\n');
+  writeFileSync(join(repo, 'new-staged.txt'), 'ns\n');
+  git(repo, 'add', 'new-staged.txt');
+  rmSync(join(repo, 'b.txt'));
+  git(repo, 'add', '-u', 'b.txt');
+  rmSync(join(repo, 'c.txt'));
+  writeFileSync(join(repo, 'untracked.txt'), 'u\n');
+
+  // Warm the staged cache WITHOUT 'p' first, then query WITH 'p' to verify staged paths are not missed.
+  rec = await rawQuery(repo, '0', '');
+  assert.equal(rec.length, 29);
+  rec = await rawQuery(repo, '0', 'p');
+  assert.equal(rec.length, 30);
+  const paths = rec[29].split('\n');
+  assert.deepEqual(paths, [
+    'SM a.txt',
+    'UM a.txt',
+    'SD b.txt',
+    'UD c.txt',
+    'SA new-staged.txt',
+    '?? untracked.txt',
+  ]);
+
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-m', 'clean');
+  rec = await rawQuery(repo, '0', 'p');
+  assert.equal(rec[29], '');
+
+  // Merge conflict reported as CC.
+  git(repo, 'checkout', '-b', 'side');
+  writeFileSync(join(repo, 'a.txt'), 'side\n');
+  git(repo, 'commit', '-am', 'side');
+  git(repo, 'checkout', 'main');
+  writeFileSync(join(repo, 'a.txt'), 'main\n');
+  git(repo, 'commit', '-am', 'main');
+  assert.throws(() => git(repo, 'merge', 'side'));
+  rec = await rawQuery(repo, '0', 'p');
+  assert.ok(rec[29].split('\n').includes('CC a.txt'), rec[29]);
+  git(repo, 'merge', '--abort');
+
+  // Submodules: nested, dirty, moved HEAD, and uninitialized.
+  const nestedSrc = join(root, 'nested-src');
+  mkdirSync(nestedSrc);
+  git(nestedSrc, 'init', '-b', 'main');
+  writeFileSync(join(nestedSrc, 'n.txt'), 'n\n');
+  git(nestedSrc, 'add', '.');
+  git(nestedSrc, 'commit', '-m', 'nested');
+  git(nestedSrc, 'tag', 'v-nested');
+  const nestedOid = git(nestedSrc, 'rev-parse', 'HEAD');
+
+  const subSrc = join(root, 'sub-src');
+  mkdirSync(subSrc);
+  git(subSrc, 'init', '-b', 'main');
+  writeFileSync(join(subSrc, 's.txt'), 's\n');
+  git(subSrc, 'add', '.');
+  git(subSrc, 'commit', '-m', 'sub1');
+  git(subSrc, '-c', 'protocol.file.allow=always', 'submodule', 'add', nestedSrc, 'inner');
+  git(subSrc, 'commit', '-m', 'add inner');
+  const subOid = git(subSrc, 'rev-parse', 'HEAD');
+
+  const uninitSrc = join(root, 'uninit-src');
+  mkdirSync(uninitSrc);
+  git(uninitSrc, 'init', '-b', 'main');
+  writeFileSync(join(uninitSrc, 'u.txt'), 'u\n');
+  git(uninitSrc, 'add', '.');
+  git(uninitSrc, 'commit', '-m', 'uninit');
+  const uninitOid = git(uninitSrc, 'rev-parse', 'HEAD');
+
+  git(repo, '-c', 'protocol.file.allow=always', 'submodule', 'add', subSrc, 'sub');
+  git(repo, '-c', 'protocol.file.allow=always', 'submodule', 'add', uninitSrc, 'uninit');
+  git(repo, '-c', 'protocol.file.allow=always', 'submodule', 'update', '--init', '--recursive');
+  git(repo, 'commit', '-m', 'add submodules');
+  git(repo, 'submodule', 'deinit', '-f', 'uninit');
+
+  // Direct submodule query ('s'): sees sub and uninit, not sub/inner.
+  rec = await rawQuery(repo, '0', 's');
+  assert.equal(rec.length, 31);
+  assert.equal(rec[29], '');
+  let subs = parseSubs(rec[30]);
+  assert.deepEqual(subs.map(s => [s.path, s.state]), [['sub', '='], ['uninit', '-']]);
+  assert.equal(subs[0].expected, subOid);
+  assert.equal(subs[0].head, subOid);
+  assert.equal(subs[1].expected, uninitOid);
+  assert.equal(subs[1].head, '');
+
+  // Dirty + moved HEAD in sub, and recursive query ('r') sees sub/inner too.
+  writeFileSync(join(repo, 'sub', 's.txt'), 'modified\n');
+  writeFileSync(join(repo, 'sub', 'extra.txt'), 'extra\n');
+  writeFileSync(join(repo, 'sub', 'inner', 'n.txt'), 'dirty-inner\n');
+  rec = await rawQuery(repo, '0', 'psr');
+  subs = parseSubs(rec[30]);
+  assert.deepEqual(subs.map(s => s.path), ['sub', 'sub/inner', 'uninit']);
+  assert.equal(subs[0].state, '=');
+  assert.equal(subs[0].unstaged, 1);
+  assert.equal(subs[0].untracked, 1);
+  assert.equal(subs[1].state, '=');
+  assert.equal(subs[1].expected, nestedOid);
+  assert.equal(subs[1].tag, 'v-nested');
+  assert.equal(subs[1].unstaged, 1);
+  assert.equal(subs[2].state, '-');
+
+  // Moving sub HEAD turns state into '+'.
+  git(join(repo, 'sub'), 'commit', '--allow-empty', '-m', 'ahead');
+  const movedOid = git(join(repo, 'sub'), 'rev-parse', 'HEAD');
+  rec = await rawQuery(repo, '1', 'r'); // no-diff mode skips dirty scans, keeps OIDs and states.
+  subs = parseSubs(rec[30]);
+  assert.equal(subs[0].state, '+');
+  assert.equal(subs[0].expected, subOid);
+  assert.equal(subs[0].head, movedOid);
+  assert.equal(subs[0].unstaged, 0);
+  assert.equal(subs[1].unstaged, 0);
+});
+
+if (windows) {
+  test('windows named pipe server lifecycle and concurrency', { timeout: 60000 }, async (t) => {
+    const root = mkdtempSync(join(tmpdir(), 'gitstatus-pipe-'));
+    const env = { ...process.env, HOME: root, XDG_CONFIG_HOME: root,
+      GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.com' };
+    for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR']) delete env[key];
+    const repo = join(root, 'repo');
+    mkdirSync(repo);
+    execFileSync('git', ['-C', repo, 'init', '-b', 'main'], { env, stdio: 'ignore' });
+    writeFileSync(join(repo, 'f.txt'), 'hi\n');
+
+    const pipeName = `gitstatusd-test-${process.pid}-${randomBytes(4).toString('hex')}`;
+    const fullPipe = `\\\\.\\pipe\\${pipeName}`;
+    const sendPipe = (payload) => new Promise((resolvePromise, reject) => {
+      const sock = createConnection(fullPipe);
+      let buf = '';
+      sock.on('connect', () => sock.write(payload));
+      sock.on('data', chunk => {
+        buf += chunk.toString('utf8');
+        const end = buf.indexOf('\x1e');
+        if (end >= 0) {
+          sock.end();
+          resolvePromise(buf.slice(0, end).split('\x1f'));
+        }
+      });
+      sock.on('error', reject);
+    });
+    const waitReady = async () => {
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        try { return await sendPipe('ping\x1f::ping\x1e'); }
+        catch { await new Promise(r => setTimeout(r, 15)); }
+      }
+      throw new Error('pipe daemon did not become ready');
+    };
+
+    const daemon = spawn(binary, ['--pipe', pipeName, '-t', '4', '-s', '-1', '-u', '-1', '-c', '-1', '-d', '-1'],
+      { env, stdio: ['ignore', 'ignore', 'pipe'] });
+    let log = '';
+    daemon.stderr.on('data', d => { log += d; });
+    t.after(async () => {
+      if (daemon.exitCode === null) {
+        try { await sendPipe('bye\x1f::shutdown\x1e'); } catch {}
+        if (daemon.exitCode === null) daemon.kill();
+      }
+      rmSync(root, { recursive: true, force: true });
+    });
+
+    const pong = await waitReady();
+    assert.equal(pong[0], 'ping');
+    assert.equal(pong[1], '1');
+    assert.match(pong[2], /^v\d+\.\d+\.\d+/);
+    assert.equal(Number(pong[3]), daemon.pid);
+
+    // A second daemon targeting the same pipe exits 0 without disrupting the owner.
+    const dup = spawn(binary, ['--pipe', pipeName, '-t', '1'], { env, stdio: 'ignore' });
+    const [dupCode] = await once(dup, 'exit');
+    assert.equal(dupCode, 0, log);
+
+    // Concurrent queries all succeed.
+    const results = await Promise.all(
+      Array.from({ length: 12 }, (_, i) => sendPipe(`c${i}\x1f${repo}\x1f0\x1fp\x1e`))
+    );
+    results.forEach((rec, i) => {
+      assert.equal(rec[0], `c${i}`);
+      assert.equal(rec[1], '1');
+      assert.equal(rec[4], 'main');
+      assert.equal(rec[29], '?? f.txt');
+    });
+
+    // Persistent connection handles multiple sequential requests.
+    const persistent = await new Promise((resolvePromise, reject) => {
+      const sock = createConnection(fullPipe);
+      let buf = '';
+      const replies = [];
+      sock.on('connect', () => sock.write(`m1\x1f${repo}\x1e`));
+      sock.on('data', chunk => {
+        buf += chunk.toString('utf8');
+        let end;
+        while ((end = buf.indexOf('\x1e')) >= 0) {
+          replies.push(buf.slice(0, end).split('\x1f'));
+          buf = buf.slice(end + 1);
+          if (replies.length === 1) sock.write(`m2\x1f${root}\x1e`);
+          else { sock.end(); resolvePromise(replies); }
+        }
+      });
+      sock.on('error', reject);
+    });
+    assert.equal(persistent[0][1], '1');
+    assert.equal(persistent[1][1], '0');
+
+    // Clean shutdown over the pipe.
+    const exited = once(daemon, 'exit');
+    const bye = await sendPipe('bye\x1f::shutdown\x1e');
+    assert.deepEqual(bye, ['bye', '1']);
+    const [exitCode] = await exited;
+    assert.equal(exitCode, 0);
+
+    // Idle timeout exits automatically.
+    const idlePipe = `${pipeName}-idle`;
+    const idleDaemon = spawn(binary, ['--pipe', idlePipe, '--idle-seconds', '1', '-t', '1'],
+      { env, stdio: 'ignore' });
+    const [idleCode] = await once(idleDaemon, 'exit');
+    assert.equal(idleCode, 0);
   });
 }

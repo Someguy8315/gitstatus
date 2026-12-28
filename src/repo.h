@@ -51,6 +51,26 @@
 
 namespace gitstatus {
 
+struct FileChange {
+  char code[3];
+  std::string path;
+
+  static FileChange Make(const char* c, const char* p) {
+    FileChange res;
+    res.code[0] = c[0];
+    res.code[1] = c[1];
+    res.code[2] = '\0';
+    res.path = p ? p : "";
+    return res;
+  }
+};
+
+struct Gitlink {
+  std::string path;
+  git_oid oid;
+  bool conflicted = false;
+};
+
 struct IndexStats {
   size_t index_size = 0;
   size_t num_staged = 0;
@@ -62,6 +82,7 @@ struct IndexStats {
   size_t num_unstaged_deleted = 0;
   size_t num_skip_worktree = 0;
   size_t num_assume_unchanged = 0;
+  std::vector<FileChange> changes;
 };
 
 class Repo {
@@ -73,7 +94,10 @@ class Repo {
   git_repository* repo() const { return repo_; }
 
   // Head can be null, in which case has_staged will be false.
-  IndexStats GetIndexStats(const git_oid* head, git_config* cfg);
+  IndexStats GetIndexStats(const git_oid* head, git_config* cfg, bool collect_paths = false);
+
+  // Returns gitlink (submodule) entries recorded in the index.
+  const std::vector<Gitlink>& GetGitlinks(bool refresh = true);
 
   // Returns the last tag in lexicographical order whose target is equal to the given, or an
   // empty string. Target can be null, in which case the tag is empty.
@@ -106,6 +130,7 @@ class Repo {
     size_t end_i;
   };
 
+  void RefreshIndex();
   void UpdateShards();
 
   int OnDelta(const char* type, const git_diff_delta& d, std::atomic<size_t>& c1, size_t m1,
@@ -126,6 +151,13 @@ class Repo {
   git_index* git_index_ = nullptr;
   std::vector<Shard> shards_;
   git_oid head_ = {};
+  bool staged_paths_cached_ = false;
+  bool collect_staged_paths_ = false;
+  bool collect_dirty_paths_ = false;
+  std::mutex staged_changes_mutex_;
+  std::vector<FileChange> staged_changes_;
+  bool gitlinks_cached_ = false;
+  std::vector<Gitlink> gitlinks_;
   TagDb tag_db_;
   // The most recent counts: ahead and behind of the upstream and the push remote.
   std::vector<CommitCount> commit_counts_;
@@ -139,6 +171,7 @@ class Repo {
   // Paths of the unstaged changes found by the current dirty scan.
   std::mutex reported_mutex_;
   std::vector<std::string> reported_;
+  std::vector<FileChange> dirty_changes_;
   // Set when the dirty scan may have skipped changes, such as after reaching a limit.
   std::atomic<bool> dirty_scan_partial_{false};
 

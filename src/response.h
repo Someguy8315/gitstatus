@@ -29,7 +29,7 @@ namespace gitstatus {
 
 class ResponseWriter {
  public:
-  ResponseWriter(std::string request_id);
+  ResponseWriter(std::string request_id, std::string* output = nullptr);
   ResponseWriter(ResponseWriter&&) = delete;
   ~ResponseWriter();
 
@@ -37,11 +37,17 @@ class ResponseWriter {
   void Print(StringView val);
   void Print(const char* val) { Print(StringView(val)); }
 
+  void BeginField();
+  void AppendSafe(StringView val);
+  void AppendRaw(char c);
+  void AppendInt(ssize_t val);
+
   void Dump(const char* log);
 
  private:
   bool done_ = false;
   std::string request_id_;
+  std::string* output_ = nullptr;
   std::ostringstream strm_;
 };
 

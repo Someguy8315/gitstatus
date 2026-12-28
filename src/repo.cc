@@ -100,6 +100,35 @@ const char* DeltaStr(git_delta_t t) {
   return "unknown";
 }
 
+const char* StagedCode(git_delta_t t) {
+  switch (t) {
+    case GIT_DELTA_ADDED: return "SA";
+    case GIT_DELTA_DELETED: return "SD";
+    case GIT_DELTA_TYPECHANGE: return "ST";
+    case GIT_DELTA_CONFLICTED: return "CC";
+    default: return "SM";
+  }
+}
+
+const char* UnstagedCode(git_delta_t t) {
+  switch (t) {
+    case GIT_DELTA_ADDED: return "UA";
+    case GIT_DELTA_DELETED: return "UD";
+    case GIT_DELTA_TYPECHANGE: return "UT";
+    case GIT_DELTA_UNTRACKED: return "??";
+    default: return "UM";
+  }
+}
+
+const char* DeltaPath(const git_diff_delta& d) {
+  return (d.new_file.path && *d.new_file.path) ? d.new_file.path : d.old_file.path;
+}
+
+bool ChangeLess(const FileChange& a, const FileChange& b) {
+  int cmp = a.path.compare(b.path);
+  return cmp != 0 ? cmp < 0 : std::strcmp(a.code, b.code) < 0;
+}
+
 }  // namespace
 
 bool Repo::Shard::Contains(Str<> str, StringView path) const {
@@ -137,7 +166,54 @@ Repo::~Repo() {
   git_repository_free(repo_);
 }
 
-IndexStats Repo::GetIndexStats(const git_oid* head, git_config* cfg) {
+void Repo::RefreshIndex() {
+  if (git_index_) {
+    int new_index;
+    int error = git_index_read_ex(git_index_, 0, &new_index);
+    // A failed parse can also invalidate the borrowed index entries.
+    if (new_index) {
+      head_ = {};
+      staged_paths_cached_ = false;
+      staged_changes_.clear();
+      gitlinks_cached_ = false;
+      gitlinks_.clear();
+      index_.reset();
+    }
+    VERIFY(!error) << GitError();
+  } else {
+    VERIFY(!git_repository_index(&git_index_, repo_)) << GitError();
+    // Query an attribute (doesn't matter which) to initialize repo's attribute
+    // cache. It's a workaround for synchronization bugs (data races) in libgit2
+    // that result from lazy cache initialization without synchronization.
+    // Thankfully, subsequent cache reads and writes are properly synchronized.
+    const char* attr;
+    VERIFY(!git_attr_get(&attr, repo_, 0, "x", "x")) << GitError();
+  }
+  // Sort on the request thread before parallel readers borrow immutable entries.
+  if (git_index_entrycount(git_index_)) git_index_get_byindex(git_index_, 0);
+}
+
+const std::vector<Gitlink>& Repo::GetGitlinks(bool refresh) {
+  if (refresh || !git_index_) RefreshIndex();
+  if (!gitlinks_cached_) {
+    gitlinks_.clear();
+    const size_t n = git_index_entrycount(git_index_);
+    for (size_t i = 0; i != n; ++i) {
+      const git_index_entry* e = git_index_get_byindex_no_sort(git_index_, i);
+      if (e->mode != GIT_FILEMODE_COMMIT) continue;
+      const bool conflicted = GIT_INDEX_ENTRY_STAGE(e) != 0;
+      if (!gitlinks_.empty() && gitlinks_.back().path == e->path) {
+        if (conflicted) gitlinks_.back().conflicted = true;
+        continue;
+      }
+      gitlinks_.push_back({e->path, e->id, conflicted});
+    }
+    gitlinks_cached_ = true;
+  }
+  return gitlinks_;
+}
+
+IndexStats Repo::GetIndexStats(const git_oid* head, git_config* cfg, bool collect_paths) {
   ON_SCOPE_EXIT(this, orig_lim = lim_) { lim_ = orig_lim; };
   auto Off = [&](const char* name) {
     int val;
@@ -157,33 +233,16 @@ IndexStats Repo::GetIndexStats(const git_oid* head, git_config* cfg) {
     lim_.max_num_conflicted = 0;
   }
 
-  if (git_index_) {
-    int new_index;
-    int error = git_index_read_ex(git_index_, 0, &new_index);
-    // A failed parse can also invalidate the borrowed index entries.
-    if (new_index) {
-      head_ = {};
-      index_.reset();
-    }
-    VERIFY(!error) << GitError();
-  } else {
-    VERIFY(!git_repository_index(&git_index_, repo_)) << GitError();
-    // Query an attribute (doesn't matter which) to initialize repo's attribute
-    // cache. It's a workaround for synchronization bugs (data races) in libgit2
-    // that result from lazy cache initialization without synchronization.
-    // Thankfully, subsequent cache reads and writes are properly synchronized.
-    const char* attr;
-    VERIFY(!git_attr_get(&attr, repo_, 0, "x", "x")) << GitError();
-  }
-
-  // Sort on the request thread before parallel readers borrow immutable entries.
-  if (git_index_entrycount(git_index_)) git_index_get_byindex(git_index_, 0);
+  RefreshIndex();
   UpdateShards();
   Store(error_, false);
   Store(unstaged_, {});
   Store(untracked_, {});
   Store(unstaged_deleted_, {});
   reported_.clear();
+  dirty_changes_.clear();
+  collect_staged_paths_ = collect_paths;
+  collect_dirty_paths_ = collect_paths;
   Store(dirty_scan_partial_, false);
 
   std::vector<const char*> dirty_candidates;
@@ -196,8 +255,11 @@ IndexStats Repo::GetIndexStats(const git_oid* head, git_config* cfg) {
   // Taken before listing so that a file modified after its stat was read has a newer mtime.
   const std::time_t scan_start = std::time(nullptr);
 
+  bool ran_staged_scan = false;
   if (!lim_.max_num_staged && !lim_.max_num_conflicted) {
     head_ = {};
+    staged_paths_cached_ = false;
+    staged_changes_.clear();
     Store(staged_, {});
     Store(conflicted_, {});
     Store(staged_new_, {});
@@ -205,27 +267,37 @@ IndexStats Repo::GetIndexStats(const git_oid* head, git_config* cfg) {
     Store(skip_worktree_, {});
     Store(assume_unchanged_, {});
   } else if (head) {
-    if (git_oid_equal(head, &head_)) {
+    if (git_oid_equal(head, &head_) && (!collect_paths || staged_paths_cached_)) {
       LOG(INFO) << "Index and HEAD unchanged; staged = " << Load(staged_)
                 << ", conflicted = " << Load(conflicted_);
     } else {
       head_ = {};
+      staged_paths_cached_ = false;
+      staged_changes_.clear();
       Store(staged_, {});
       Store(conflicted_, {});
       Store(staged_new_, {});
       Store(staged_deleted_, {});
       Store(skip_worktree_, {});
       Store(assume_unchanged_, {});
+      ran_staged_scan = true;
       StartStagedScan(head);
     }
   } else {
     head_ = {};
+    staged_paths_cached_ = false;
+    staged_changes_.clear();
     size_t staged = 0;
     size_t skip_worktree = 0;
     size_t assume_unchanged = 0;
     for (size_t i = 0; i != index_size; ++i) {
       const git_index_entry* entry = git_index_get_byindex_no_sort(git_index_, i);
-      if (!(entry->flags_extended & GIT_INDEX_ENTRY_INTENT_TO_ADD)) ++staged;
+      if (!(entry->flags_extended & GIT_INDEX_ENTRY_INTENT_TO_ADD)) {
+        ++staged;
+        if (collect_paths && staged <= lim_.max_num_staged) {
+          staged_changes_.push_back(FileChange::Make("SA", entry->path));
+        }
+      }
       if (entry->flags_extended & GIT_INDEX_ENTRY_SKIP_WORKTREE) ++skip_worktree;
       if (entry->flags & GIT_INDEX_ENTRY_VALID) ++assume_unchanged;
     }
@@ -255,21 +327,34 @@ IndexStats Repo::GetIndexStats(const git_oid* head, git_config* cfg) {
 
   Wait();
   VERIFY(!Load(error_));
-  if (head && (lim_.max_num_staged || lim_.max_num_conflicted)) head_ = *head;
+  if (head && (lim_.max_num_staged || lim_.max_num_conflicted)) {
+    head_ = *head;
+    if (ran_staged_scan && collect_paths) {
+      std::sort(staged_changes_.begin(), staged_changes_.end(), ChangeLess);
+      staged_paths_cached_ = true;
+    }
+  }
   RememberVerified(stat_candidates, scan_start, index_size);
 
   size_t num_staged = std::min(Load(staged_), lim_.max_num_staged);
   size_t num_unstaged = std::min(Load(unstaged_), lim_.max_num_unstaged);
-  return {.index_size = index_size,
-          .num_staged = num_staged,
-          .num_unstaged = num_unstaged,
-          .num_conflicted = std::min(Load(conflicted_), lim_.max_num_conflicted),
-          .num_untracked = std::min(Load(untracked_), lim_.max_num_untracked),
-          .num_staged_new = std::min(Load(staged_new_), num_staged),
-          .num_staged_deleted = std::min(Load(staged_deleted_), num_staged),
-          .num_unstaged_deleted = std::min(Load(unstaged_deleted_), num_unstaged),
-          .num_skip_worktree = Load(skip_worktree_),
-          .num_assume_unchanged = Load(assume_unchanged_)};
+  IndexStats res = {.index_size = index_size,
+                    .num_staged = num_staged,
+                    .num_unstaged = num_unstaged,
+                    .num_conflicted = std::min(Load(conflicted_), lim_.max_num_conflicted),
+                    .num_untracked = std::min(Load(untracked_), lim_.max_num_untracked),
+                    .num_staged_new = std::min(Load(staged_new_), num_staged),
+                    .num_staged_deleted = std::min(Load(staged_deleted_), num_staged),
+                    .num_unstaged_deleted = std::min(Load(unstaged_deleted_), num_unstaged),
+                    .num_skip_worktree = Load(skip_worktree_),
+                    .num_assume_unchanged = Load(assume_unchanged_)};
+  if (collect_paths) {
+    res.changes.reserve(staged_changes_.size() + dirty_changes_.size());
+    res.changes.insert(res.changes.end(), staged_changes_.begin(), staged_changes_.end());
+    res.changes.insert(res.changes.end(), dirty_changes_.begin(), dirty_changes_.end());
+    std::sort(res.changes.begin(), res.changes.end(), ChangeLess);
+  }
+  return res;
 }
 
 int Repo::OnDelta(const char* type, const git_diff_delta& d, std::atomic<size_t>& c1, size_t m1,
@@ -315,6 +400,10 @@ void Repo::StartDirtyScan(const std::vector<const char*>& paths) {
     Repo* repo = static_cast<Repo*>(payload);
     if (Load(repo->error_)) return GIT_EUSER;
     if (delta->status == GIT_DELTA_UNTRACKED) {
+      if (repo->collect_dirty_paths_ && repo->lim_.max_num_untracked > 0) {
+        std::unique_lock<std::mutex> lock(repo->reported_mutex_);
+        repo->dirty_changes_.push_back(FileChange::Make("??", DeltaPath(*delta)));
+      }
       return repo->OnDelta("untracked", *delta, repo->untracked_, repo->lim_.max_num_untracked,
                            repo->unstaged_, repo->lim_.max_num_unstaged);
     } else {
@@ -322,6 +411,10 @@ void Repo::StartDirtyScan(const std::vector<const char*>& paths) {
       {
         std::unique_lock<std::mutex> lock(repo->reported_mutex_);
         repo->reported_.push_back(delta->old_file.path);
+        if (repo->collect_dirty_paths_ && repo->lim_.max_num_unstaged > 0) {
+          repo->dirty_changes_.push_back(
+              FileChange::Make(UnstagedCode(delta->status), DeltaPath(*delta)));
+        }
       }
       return repo->OnDelta("unstaged", *delta, repo->unstaged_, repo->lim_.max_num_unstaged,
                            repo->untracked_, repo->lim_.max_num_untracked);
@@ -395,9 +488,18 @@ void Repo::StartStagedScan(const git_oid* head) {
     Repo* repo = static_cast<Repo*>(payload);
     if (Load(repo->error_)) return GIT_EUSER;
     if (delta->status == GIT_DELTA_CONFLICTED) {
+      if (repo->collect_staged_paths_ && repo->lim_.max_num_conflicted > 0) {
+        std::unique_lock<std::mutex> lock(repo->staged_changes_mutex_);
+        repo->staged_changes_.push_back(FileChange::Make("CC", DeltaPath(*delta)));
+      }
       return repo->OnDelta("conflicted", *delta, repo->conflicted_, repo->lim_.max_num_conflicted,
                            repo->staged_, repo->lim_.max_num_staged);
     } else {
+      if (repo->collect_staged_paths_ && repo->lim_.max_num_staged > 0) {
+        std::unique_lock<std::mutex> lock(repo->staged_changes_mutex_);
+        repo->staged_changes_.push_back(
+            FileChange::Make(StagedCode(delta->status), DeltaPath(*delta)));
+      }
       if (delta->status == GIT_DELTA_ADDED) Inc(repo->staged_new_);
       if (delta->status == GIT_DELTA_DELETED) Inc(repo->staged_deleted_);
       return repo->OnDelta("staged", *delta, repo->staged_, repo->lim_.max_num_staged,

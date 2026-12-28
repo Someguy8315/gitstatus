@@ -34,7 +34,13 @@ struct Request {
   std::string dir;
   bool from_dotgit = false;
   bool diff = true;
+  bool paths = false;
+  bool submodules = false;
+  bool recursive_submodules = false;
 };
+
+Request ParseRequest(const std::string& s);
+bool IsProcessAlive(int pid);
 
 std::ostream& operator<<(std::ostream& strm, const Request& req);
 

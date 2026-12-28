@@ -69,8 +69,15 @@ struct Options : Limits {
   // such as memory and file descriptors. The next request for a repo that's been closed is much
   // slower than for a repo that hasn't been. Negative value means infinity.
   Duration repo_ttl = std::chrono::seconds(3600);
+#ifdef _WIN32
+  // If non-empty, serve requests over this Windows named pipe instead of stdin/stdout.
+  std::string pipe_name;
+  // Exit after being idle with no connected clients for this long. Negative means infinity.
+  Duration idle_timeout = std::chrono::seconds(-1);
+#endif
 };
 
+const char* Version();
 Options ParseOptions(int argc, char** argv);
 
 }  // namespace gitstatus

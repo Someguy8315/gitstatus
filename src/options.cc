@@ -212,6 +212,16 @@ void PrintUsage() {
             << "   Immediately exit with code 11 if gitstatusd version (see --version) doesn't\n"
             << "   does not match the specified pattern. Matching is done with fnmatch(3)\n"
             << "   without flags.\n"
+#ifdef _WIN32
+            << "\n"
+            << "  --pipe=STR\n"
+            << "   Serve requests over the specified Windows named pipe instead of stdin/stdout.\n"
+            << "   Exits with status 0 if another instance already owns the pipe.\n"
+            << "\n"
+            << "  --idle-seconds=NUM [default=-1]\n"
+            << "   In --pipe mode, exit after this many seconds with no connected clients or\n"
+            << "   requests. Negative value means infinity.\n"
+#endif
             << "\n"
             << "  -h, --help\n"
             << "  Display this help and exit.\n"
@@ -228,6 +238,9 @@ void PrintUsage() {
             << "       is treated as GIT_DIR.\n"
             << "    3. (Optional) '1' to disable computation of anything that requires reading\n"
             << "       git index; '0' for the default behavior of computing everything.\n"
+            << "    4. (Optional) Extra response flags: 'p' includes changed file paths (field 30),\n"
+            << "       's' includes direct submodules (field 31), 'r' includes recursive submodules\n"
+            << "       (implies 's').\n"
             << "\n"
             << "OUTPUT\n"
             << "\n"
@@ -325,6 +338,8 @@ void PrintUsage() {
             << "  A PARTICULAR PURPOSE." << std::endl;
 }
 
+}  // namespace
+
 const char* Version() {
 #define _INTERNAL_GITSTATUS_STRINGIZE(x) _INTERNAL_GITSTATUS_STRINGIZE_I(x)
 #define _INTERNAL_GITSTATUS_STRINGIZE_I(x) #x
@@ -333,9 +348,10 @@ const char* Version() {
 #undef _INTERNAL_GITSTATUS_STRINGIZE
 }
 
-}  // namespace
-
 Options ParseOptions(int argc, char** argv) {
+#ifdef _WIN32
+  enum { kOptPipe = 1000, kOptIdleSeconds = 1001 };
+#endif
   const struct option opts[] = {{"help", no_argument, nullptr, 'h'},
                                 {"version", no_argument, nullptr, 'V'},
                                 {"version-glob", required_argument, nullptr, 'G'},
@@ -354,6 +370,10 @@ Options ParseOptions(int argc, char** argv) {
                                 {"ignore-status-show-untracked-files", no_argument, nullptr, 'U'},
                                 {"ignore-bash-show-untracked-files", no_argument, nullptr, 'W'},
                                 {"ignore-bash-show-dirty-state", no_argument, nullptr, 'D'},
+#ifdef _WIN32
+                                {"pipe", required_argument, nullptr, kOptPipe},
+                                {"idle-seconds", required_argument, nullptr, kOptIdleSeconds},
+#endif
                                 {}};
   Options res;
   while (true) {
@@ -436,6 +456,14 @@ Options ParseOptions(int argc, char** argv) {
       case 'D':
         res.ignore_bash_show_dirty_state = true;
         break;
+#ifdef _WIN32
+      case kOptPipe:
+        res.pipe_name = optarg;
+        break;
+      case kOptIdleSeconds:
+        res.idle_timeout = std::chrono::seconds(ParseLong(optarg));
+        break;
+#endif
       default:
         std::exit(10);
     }

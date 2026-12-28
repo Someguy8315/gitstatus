@@ -39,7 +39,8 @@ void SafePrint(std::ostream& strm, StringView s) {
 
 }  // namespace
 
-ResponseWriter::ResponseWriter(std::string request_id) : request_id_(std::move(request_id)) {
+ResponseWriter::ResponseWriter(std::string request_id, std::string* output)
+    : request_id_(std::move(request_id)), output_(output) {
   SafePrint(strm_, request_id_);
   Print(1);
 }
@@ -54,20 +55,33 @@ ResponseWriter::~ResponseWriter() {
 }
 
 void ResponseWriter::Print(ssize_t val) {
-  strm_ << kFieldSep;
-  strm_ << val;
+  BeginField();
+  AppendInt(val);
 }
 
 void ResponseWriter::Print(StringView val) {
-  strm_ << kFieldSep;
-  SafePrint(strm_, val);
+  BeginField();
+  AppendSafe(val);
 }
+
+void ResponseWriter::BeginField() { strm_ << kFieldSep; }
+
+void ResponseWriter::AppendSafe(StringView val) { SafePrint(strm_, val); }
+
+void ResponseWriter::AppendRaw(char c) { strm_ << c; }
+
+void ResponseWriter::AppendInt(ssize_t val) { strm_ << val; }
 
 void ResponseWriter::Dump(const char* log) {
   CHECK(!done_);
   done_ = true;
   LOG(INFO) << "Replying " << log;
-  std::cout << strm_.str() << kMsgSep << std::flush;
+  if (output_) {
+    *output_ = strm_.str();
+    output_->push_back(kMsgSep);
+  } else {
+    std::cout << strm_.str() << kMsgSep << std::flush;
+  }
 }
 
 }  // namespace gitstatus

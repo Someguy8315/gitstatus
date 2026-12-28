@@ -44,30 +44,6 @@ namespace gitstatus {
 
 namespace {
 
-Request ParseRequest(const std::string& s) {
-  Request res;
-  auto begin = s.begin(), end = s.end(), sep = std::find(begin, end, kFieldSep);
-  VERIFY(sep != end) << "Malformed request: " << s;
-  res.id.assign(begin, sep);
-
-  begin = sep + 1;
-  if (*begin == ':') {
-    res.from_dotgit = true;
-    ++begin;
-  }
-  sep = std::find(begin, end, kFieldSep);
-  res.dir.assign(begin, sep);
-#ifdef _WIN32
-  std::replace(res.dir.begin(), res.dir.end(), '\\', '/');
-#endif
-  if (sep == end) return res;
-
-  begin = sep + 1;
-  VERIFY(begin + 1 == end && (*begin == '0' || *begin == '1')) << "Malformed request: " << s;
-  res.diff = *begin == '0';
-  return res;
-}
-
 #ifndef _WIN32
 bool IsLockedFd(int fd) {
   CHECK(fd >= 0);
@@ -79,7 +55,55 @@ bool IsLockedFd(int fd) {
 }
 #endif
 
-bool IsAlive(int pid) {
+}  // namespace
+
+Request ParseRequest(const std::string& s) {
+  Request res;
+  auto begin = s.begin(), end = s.end(), sep = std::find(begin, end, kFieldSep);
+  VERIFY(sep != end) << "Malformed request: " << s;
+  res.id.assign(begin, sep);
+
+  begin = sep + 1;
+  sep = std::find(begin, end, kFieldSep);
+  // Control commands start with "::" (e.g. "::ping", "::shutdown") and are never gitdirs.
+  if (begin != sep && *begin == ':' && (begin + 1 == sep || begin[1] != ':')) {
+    res.from_dotgit = true;
+    ++begin;
+  }
+  res.dir.assign(begin, sep);
+#ifdef _WIN32
+  std::replace(res.dir.begin(), res.dir.end(), '\\', '/');
+#endif
+  if (sep == end) return res;
+
+  begin = sep + 1;
+  sep = std::find(begin, end, kFieldSep);
+  VERIFY(begin + 1 == sep && (*begin == '0' || *begin == '1')) << "Malformed request: " << s;
+  res.diff = *begin == '0';
+  if (sep == end) return res;
+
+  begin = sep + 1;
+  VERIFY(std::find(begin, end, kFieldSep) == end) << "Malformed request: " << s;
+  for (auto it = begin; it != end; ++it) {
+    switch (*it) {
+      case 'p':
+        res.paths = true;
+        break;
+      case 's':
+        res.submodules = true;
+        break;
+      case 'r':
+        res.submodules = true;
+        res.recursive_submodules = true;
+        break;
+      default:
+        VERIFY(false) << "Malformed request flag: " << s;
+    }
+  }
+  return res;
+}
+
+bool IsProcessAlive(int pid) {
 #ifdef _WIN32
   HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, pid);
   if (!h) return false;
@@ -91,12 +115,16 @@ bool IsAlive(int pid) {
 #endif
 }
 
-}  // namespace
-
 std::ostream& operator<<(std::ostream& strm, const Request& req) {
   strm << Print(req.id) << " for " << Print(req.dir);
   if (req.from_dotgit) strm << " [from-dotgit]";
   if (!req.diff) strm << " [no-diff]";
+  if (req.paths) strm << " [paths]";
+  if (req.recursive_submodules) {
+    strm << " [submodules=recursive]";
+  } else if (req.submodules) {
+    strm << " [submodules]";
+  }
   return strm;
 }
 
@@ -164,7 +192,7 @@ bool RequestReader::ReadRequest(Request& req) {
         std::exit(0);
       }
 #endif
-      if (parent_pid_ >= 0 && !IsAlive(parent_pid_)) {
+      if (parent_pid_ >= 0 && !IsProcessAlive(parent_pid_)) {
         LOG(INFO) << "Parent process " << parent_pid_ << " is gone. Exiting.";
         std::exit(0);
       }
