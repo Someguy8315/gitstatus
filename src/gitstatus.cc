@@ -287,7 +287,7 @@ std::string DescriptionKey(git_repository* repo, const git_oid* oid) {
     if (!target) return {};
     key.append(name + 10).push_back('\0');
     key.append(reinterpret_cast<const char*>(target->id), GIT_OID_RAWSZ);
-    if (key.size() > 128 * 1024) return {};
+    if (key.size() > 4 * 1024 * 1024) return {};
   }
   return rc == GIT_ITEROVER ? key : std::string();
 }
@@ -919,7 +919,6 @@ int GitStatus(int argc, char** argv) {
   git_libgit2_opts(GIT_OPT_DISABLE_INDEX_CHECKSUM_VERIFICATION, 1);
   git_libgit2_opts(GIT_OPT_DISABLE_INDEX_FILEPATH_VALIDATION, 1);
 
-#ifdef _WIN32
   if (!opts.pipe_name.empty()) {
     return RunPipeServer(opts, cache, [&](Request req, std::string& response, bool& shutdown) {
       LOG(INFO) << "Processing request: " << req;
@@ -931,7 +930,6 @@ int GitStatus(int argc, char** argv) {
       }
     });
   }
-#endif
 
   RequestReader reader(fileno(stdin), opts.lock_fd, opts.parent_pid);
   while (true) {

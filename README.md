@@ -27,6 +27,10 @@
 > fetch/repack from deleting old packs. Linux keeps these resources cached: unlinking open or
 > mapped files is allowed there, and existing readers can continue using the old inode.
 >
+> `gitstatusd --pipe=NAME` lets several clients share one daemon, over a named pipe on Windows and a
+> Unix domain socket elsewhere. The socket is `NAME` in `$XDG_RUNTIME_DIR`, or a path if `NAME` has a
+> slash. `--idle-seconds` stops an unused daemon.
+>
 > In extended queries, `sd` and `rd` request Git-style descriptions in the submodule tag
 > column (direct and recursive respectively). Plain `s` and `r` still return exact tags
 > without walking history. The `--contains` lookup searches up to 4096 first-parent

@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, statSync, writeFileSync, rmSync, symlinkSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { resolve, join } from 'node:path';
@@ -484,6 +484,25 @@ test('extended paths and submodule queries', { timeout: 60000 }, async (t) => {
   git(sub, 'checkout', '--detach', 'HEAD~2');
   assert.equal(parseSubs((await rawQuery(repo, '1', 'sd'))[30])[0].tag, git(sub, 'describe', '--contains'));
 
+  // The nearest tag wins even if the walk by date finds several others first.
+  const commitAt = (day, ...args) => execFileSync('git', ['-C', sub, ...args],
+    { env: { ...env, GIT_AUTHOR_DATE: `2020-01-${day}T00:00:00Z`, GIT_COMMITTER_DATE: `2020-01-${day}T00:00:00Z` }, stdio: 'ignore' });
+  git(sub, 'checkout', '-q', '--orphan', 'many-tags');
+  commitAt('01', 'commit', '--allow-empty', '-m', 'root');
+  const orphan = git(sub, 'rev-parse', 'HEAD');
+  for (let i = 0; i < 8; ++i) commitAt('02', 'commit', '--allow-empty', '-m', `old ${i}`);
+  git(sub, 'tag', '-a', 'nearest', '-m', 'nearest');
+  for (let i = 10; i < 16; ++i) {
+    git(sub, 'checkout', '-q', '-b', `side-${i}`, orphan);
+    commitAt(i, 'commit', '--allow-empty', '-m', `side ${i}`);
+    git(sub, 'tag', '-a', `side-tag-${i}`, '-m', 'side');
+    git(sub, 'checkout', '-q', 'many-tags');
+    commitAt('20', 'merge', '--no-ff', '-m', `merge ${i}`, `side-${i}`);
+  }
+  assert.match(git(sub, 'describe'), /^nearest-12-g/);
+  assert.equal(parseSubs((await rawQuery(repo, '1', 'sd'))[30])[0].tag, git(sub, 'describe'));
+  git(sub, 'checkout', '-q', '--detach', movedOid);
+
   // Extended flags: branches (b), tags (t, including packed tags), stashes (h), and plain/decorated log (l/L).
   git(repo, 'branch', 'alpha');
   git(repo, 'branch', 'zeta');
@@ -546,111 +565,133 @@ test('extended paths and submodule queries', { timeout: 60000 }, async (t) => {
   for (let i = 0; i < 2; ++i) assert.equal((await subjects()).length, Number(git(shallow, 'rev-list', '--count', 'HEAD')));
 });
 
-if (windows) {
-  test('windows named pipe server lifecycle and concurrency', { timeout: 60000 }, async (t) => {
-    const root = mkdtempSync(join(tmpdir(), 'gitstatus-pipe-'));
-    const env = { ...process.env, HOME: root, XDG_CONFIG_HOME: root,
-      GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
-      GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.com',
-      GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.com' };
-    for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR']) delete env[key];
-    const repo = join(root, 'repo');
-    mkdirSync(repo);
-    execFileSync('git', ['-C', repo, 'init', '-b', 'main'], { env, stdio: 'ignore' });
-    writeFileSync(join(repo, 'f.txt'), 'hi\n');
+test('pipe server lifecycle and concurrency', { timeout: 60000 }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'gitstatus-pipe-'));
+  const env = { ...process.env, HOME: root, XDG_CONFIG_HOME: root,
+    GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.com',
+    GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.com' };
+  for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR']) delete env[key];
+  const repo = join(root, 'repo');
+  mkdirSync(repo);
+  execFileSync('git', ['-C', repo, 'init', '-b', 'main'], { env, stdio: 'ignore' });
+  writeFileSync(join(repo, 'f.txt'), 'hi\n');
 
-    const pipeName = `gitstatusd-test-${process.pid}-${randomBytes(4).toString('hex')}`;
-    const fullPipe = `\\\\.\\pipe\\${pipeName}`;
-    const sendPipe = (payload) => new Promise((resolvePromise, reject) => {
-      const sock = createConnection(fullPipe);
-      let buf = '';
-      sock.on('connect', () => sock.write(payload));
-      sock.on('data', chunk => {
-        buf += chunk.toString('utf8');
-        const end = buf.indexOf('\x1e');
-        if (end >= 0) {
-          sock.end();
-          resolvePromise(buf.slice(0, end).split('\x1f'));
-        }
-      });
-      sock.on('error', reject);
-    });
-    const waitReady = async () => {
-      const deadline = Date.now() + 5000;
-      while (Date.now() < deadline) {
-        try { return await sendPipe('ping\x1f::ping\x1e'); }
-        catch { await new Promise(r => setTimeout(r, 15)); }
+  // On Windows a named pipe; elsewhere a Unix domain socket, here given as a path.
+  const pipeName = windows ? `gitstatusd-test-${process.pid}-${randomBytes(4).toString('hex')}` : join(root, 'run', 'sock');
+  const fullPipe = windows ? `\\\\.\\pipe\\${pipeName}` : pipeName;
+  const sendPipe = (payload) => new Promise((resolvePromise, reject) => {
+    const sock = createConnection(fullPipe);
+    let buf = '';
+    sock.on('connect', () => sock.write(payload));
+    sock.on('data', chunk => {
+      buf += chunk.toString('utf8');
+      const end = buf.indexOf('\x1e');
+      if (end >= 0) {
+        sock.end();
+        resolvePromise(buf.slice(0, end).split('\x1f'));
       }
-      throw new Error('pipe daemon did not become ready');
-    };
-
-    const daemon = spawn(binary, ['--pipe', pipeName, '-t', '4', '-s', '-1', '-u', '-1', '-c', '-1', '-d', '-1'],
-      { env, stdio: ['ignore', 'ignore', 'pipe'] });
-    let log = '';
-    daemon.stderr.on('data', d => { log += d; });
-    t.after(async () => {
-      if (daemon.exitCode === null) {
-        try { await sendPipe('bye\x1f::shutdown\x1e'); } catch {}
-        if (daemon.exitCode === null) daemon.kill();
-      }
-      rmSync(root, { recursive: true, force: true });
     });
-
-    const pong = await waitReady();
-    assert.equal(pong[0], 'ping');
-    assert.equal(pong[1], '1');
-    assert.match(pong[2], /^v\d+\.\d+\.\d+/);
-    assert.equal(Number(pong[3]), daemon.pid);
-
-    // A second daemon targeting the same pipe exits 0 without disrupting the owner.
-    const dup = spawn(binary, ['--pipe', pipeName, '-t', '1'], { env, stdio: 'ignore' });
-    const [dupCode] = await once(dup, 'exit');
-    assert.equal(dupCode, 0, log);
-
-    // Concurrent queries all succeed.
-    const results = await Promise.all(
-      Array.from({ length: 12 }, (_, i) => sendPipe(`c${i}\x1f${repo}\x1f0\x1fp\x1e`))
-    );
-    results.forEach((rec, i) => {
-      assert.equal(rec[0], `c${i}`);
-      assert.equal(rec[1], '1');
-      assert.equal(rec[4], 'main');
-      assert.equal(rec[29], '?? f.txt');
-    });
-
-    // Persistent connection handles multiple sequential requests.
-    const persistent = await new Promise((resolvePromise, reject) => {
-      const sock = createConnection(fullPipe);
-      let buf = '';
-      const replies = [];
-      sock.on('connect', () => sock.write(`m1\x1f${repo}\x1e`));
-      sock.on('data', chunk => {
-        buf += chunk.toString('utf8');
-        let end;
-        while ((end = buf.indexOf('\x1e')) >= 0) {
-          replies.push(buf.slice(0, end).split('\x1f'));
-          buf = buf.slice(end + 1);
-          if (replies.length === 1) sock.write(`m2\x1f${root}\x1e`);
-          else { sock.end(); resolvePromise(replies); }
-        }
-      });
-      sock.on('error', reject);
-    });
-    assert.equal(persistent[0][1], '1');
-    assert.equal(persistent[1][1], '0');
-
-    // Clean shutdown over the pipe.
-    const exited = once(daemon, 'exit');
-    const bye = await sendPipe('bye\x1f::shutdown\x1e');
-    assert.deepEqual(bye, ['bye', '1']);
-    const [exitCode] = await exited;
-    assert.equal(exitCode, 0);
-
-    // Idle timeout exits automatically.
-    const idlePipe = `${pipeName}-idle`;
-    const idleDaemon = spawn(binary, ['--pipe', idlePipe, '--idle-seconds', '1', '-t', '1'],
-      { env, stdio: 'ignore' });
-    const [idleCode] = await once(idleDaemon, 'exit');
-    assert.equal(idleCode, 0);
+    sock.on('error', reject);
   });
-}
+  const waitReady = async () => {
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      try { return await sendPipe('ping\x1f::ping\x1e'); }
+      catch { await new Promise(r => setTimeout(r, 15)); }
+    }
+    throw new Error('pipe daemon did not become ready');
+  };
+
+  const daemon = spawn(binary, ['--pipe', pipeName, '-t', '4', '-s', '-1', '-u', '-1', '-c', '-1', '-d', '-1'],
+    { env, stdio: ['ignore', 'ignore', 'pipe'] });
+  let log = '';
+  daemon.stderr.on('data', d => { log += d; });
+  t.after(async () => {
+    if (daemon.exitCode === null) {
+      try { await sendPipe('bye\x1f::shutdown\x1e'); } catch {}
+      if (daemon.exitCode === null) daemon.kill();
+    }
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const pong = await waitReady();
+  assert.equal(pong[0], 'ping');
+  assert.equal(pong[1], '1');
+  assert.match(pong[2], /^v\d+\.\d+\.\d+/);
+  assert.equal(Number(pong[3]), daemon.pid);
+
+  if (!windows) {
+    // Only the owner may use the socket.
+    assert.equal(statSync(join(root, 'run')).mode & 0o777, 0o700);
+    assert.equal(statSync(pipeName).mode & 0o077, 0);
+  }
+
+  // A second daemon targeting the same pipe exits 0 without disrupting the owner.
+  const dup = spawn(binary, ['--pipe', pipeName, '-t', '1'], { env, stdio: 'ignore' });
+  const [dupCode] = await once(dup, 'exit');
+  assert.equal(dupCode, 0, log);
+
+  // Concurrent queries all succeed.
+  const results = await Promise.all(
+    Array.from({ length: 12 }, (_, i) => sendPipe(`c${i}\x1f${repo}\x1f0\x1fp\x1e`))
+  );
+  results.forEach((rec, i) => {
+    assert.equal(rec[0], `c${i}`);
+    assert.equal(rec[1], '1');
+    assert.equal(rec[4], 'main');
+    assert.equal(rec[29], '?? f.txt');
+  });
+
+  // Persistent connection handles multiple sequential requests.
+  const persistent = await new Promise((resolvePromise, reject) => {
+    const sock = createConnection(fullPipe);
+    let buf = '';
+    const replies = [];
+    sock.on('connect', () => sock.write(`m1\x1f${repo}\x1e`));
+    sock.on('data', chunk => {
+      buf += chunk.toString('utf8');
+      let end;
+      while ((end = buf.indexOf('\x1e')) >= 0) {
+        replies.push(buf.slice(0, end).split('\x1f'));
+        buf = buf.slice(end + 1);
+        if (replies.length === 1) sock.write(`m2\x1f${root}\x1e`);
+        else { sock.end(); resolvePromise(replies); }
+      }
+    });
+    sock.on('error', reject);
+  });
+  assert.equal(persistent[0][1], '1');
+  assert.equal(persistent[1][1], '0');
+
+  // Clean shutdown over the pipe.
+  const exited = once(daemon, 'exit');
+  const bye = await sendPipe('bye\x1f::shutdown\x1e');
+  assert.deepEqual(bye, ['bye', '1']);
+  const [exitCode] = await exited;
+  assert.equal(exitCode, 0);
+
+  if (!windows) {
+    // The owner removes its socket, and a successor replaces one left by a killed owner.
+    assert.equal(existsSync(pipeName), false);
+    const first = spawn(binary, ['--pipe', pipeName, '-t', '1'], { env, stdio: 'ignore' });
+    await waitReady();
+    const killed = once(first, 'exit');
+    first.kill('SIGKILL');
+    await killed;
+    assert.equal(existsSync(pipeName), true);
+    const second = spawn(binary, ['--pipe', pipeName, '-t', '1'], { env, stdio: 'ignore' });
+    const pong = await waitReady();
+    assert.equal(Number(pong[3]), second.pid);
+    const done = once(second, 'exit');
+    await sendPipe('bye\x1f::shutdown\x1e');
+    assert.equal((await done)[0], 0);
+  }
+
+  // Idle timeout exits automatically.
+  const idlePipe = `${pipeName}-idle`;
+  const idleDaemon = spawn(binary, ['--pipe', idlePipe, '--idle-seconds', '1', '-t', '1'],
+    { env, stdio: 'ignore' });
+  const [idleCode] = await once(idleDaemon, 'exit');
+  assert.equal(idleCode, 0);
+});

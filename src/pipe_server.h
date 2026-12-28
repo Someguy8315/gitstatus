@@ -18,8 +18,6 @@
 #ifndef ROMKATV_GITSTATUS_PIPE_SERVER_H_
 #define ROMKATV_GITSTATUS_PIPE_SERVER_H_
 
-#ifdef _WIN32
-
 #include <functional>
 #include <string>
 
@@ -31,13 +29,17 @@ namespace gitstatus {
 
 using RequestHandler = std::function<void(Request, std::string& response, bool& shutdown)>;
 
-// Serves gitstatusd requests over the Windows named pipe in opts.pipe_name.
-// Returns 0 on clean exit (including when another instance already owns the pipe), non-zero on
-// fatal startup error.
+// Serves gitstatusd requests over opts.pipe_name: a named pipe on Windows and a Unix domain socket
+// elsewhere (see SocketPath). Returns 0 on clean exit (including when another instance already
+// owns the pipe), non-zero on fatal startup error.
 int RunPipeServer(const Options& opts, RepoCache& cache, RequestHandler handler);
 
-}  // namespace gitstatus
+#ifndef _WIN32
+// The socket for --pipe=name: name itself if it contains a slash, otherwise name in
+// $XDG_RUNTIME_DIR, or in /tmp/gitstatusd-<uid> without a usable runtime directory.
+std::string SocketPath(const std::string& name);
+#endif
 
-#endif  // _WIN32
+}  // namespace gitstatus
 
 #endif  // ROMKATV_GITSTATUS_PIPE_SERVER_H_
