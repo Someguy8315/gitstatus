@@ -31,6 +31,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -1068,6 +1069,17 @@ int GitStatus(int argc, char** argv) {
 
   InitGlobalThreadPool(opts.num_threads);
   VERIFY(git_libgit2_init() > 0) << GitError();
+  // The daemon opens many repositories by path, without GIT_REPOSITORY_OPEN_FROM_ENV.
+  // Respect Git's system config opt-out without letting GIT_DIR redirect requests.
+  if (const char* value = std::getenv("GIT_CONFIG_NOSYSTEM")) {
+    int disabled = 0;
+    if (git_config_parse_bool(&disabled, value) == 0 && disabled) {
+      VERIFY(git_libgit2_opts(GIT_OPT_SET_SEARCH_PATH, GIT_CONFIG_LEVEL_SYSTEM, "") == 0);
+#ifdef _WIN32
+      VERIFY(git_libgit2_opts(GIT_OPT_SET_SEARCH_PATH, GIT_CONFIG_LEVEL_PROGRAMDATA, "") == 0);
+#endif
+    }
+  }
   git_libgit2_opts(GIT_OPT_ENABLE_STRICT_HASH_VERIFICATION, 0);
   git_libgit2_opts(GIT_OPT_DISABLE_INDEX_CHECKSUM_VERIFICATION, 1);
   git_libgit2_opts(GIT_OPT_DISABLE_INDEX_FILEPATH_VALIDATION, 1);

@@ -573,6 +573,10 @@ test('nested submodule changes and hints for clients', { timeout: 60000 }, (t) =
     GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.com',
     GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.com' };
   for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_CONFIG_GLOBAL']) delete env[key];
+  // libgit2 searches these Windows locations as well as HOME and XDG_CONFIG_HOME.
+  if (windows) {
+    Object.assign(env, { HOMEDRIVE: root.slice(0, 2), HOMEPATH: root.slice(2), APPDATA: root, LOCALAPPDATA: root });
+  }
   const git = (dir, ...args) => execFileSync('git', ['-C', join(root, dir), ...args], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
   const put = (path, text) => writeFileSync(join(root, path), text);
   for (const name of ['leaf', 'middle', 'other', 'top']) {
