@@ -118,11 +118,48 @@ using ScanRoot = const std::wstring&;
 using ScanRoot = int;
 #endif
 
+bool IsDotGitEntry(const Str<>& str, const IndexDir& dir, StringView basename) {
+  return str.Eq(basename, StringView(".git/")) ||
+         (dir.path.len == 0 && str.Eq(basename, StringView(".git")));
+}
+
+DirFingerprint ComputeDirFingerprint(const IndexDir& dir) {
+  uint64_t h1 = 14695981039346656037ULL;
+  uint64_t h2 = 0x9e3779b97f4a7c15ULL;
+  auto MixBytes = [&](const void* data, size_t len) {
+    const auto* p = static_cast<const unsigned char*>(data);
+    for (size_t i = 0; i != len; ++i) {
+      h1 = (h1 ^ p[i]) * 1099511628211ULL;
+      h2 = (h2 ^ (static_cast<uint64_t>(p[i]) + 0x9e3779b97f4a7c15ULL + (h2 << 6) + (h2 >> 2)));
+    }
+    h1 ^= 0xffULL;
+    h2 = (h2 ^ (len + 1)) * 0xbf58476d1ce4e5b9ULL;
+  };
+  auto MixVal = [&](auto v) { MixBytes(&v, sizeof(v)); };
+
+  for (const StringView& s : dir.subdirs) {
+    MixBytes(s.ptr, s.len);
+  }
+  for (const git_index_entry* e : dir.files) {
+    MixBytes(e->path, std::strlen(e->path));
+    MixVal(e->mode);
+    MixVal(e->file_size);
+    MixVal(e->mtime.seconds);
+    MixVal(e->mtime.nanoseconds);
+    MixVal(e->ino);
+    MixVal(e->flags);
+    MixVal(e->flags_extended);
+    MixBytes(e->id.id, sizeof(e->id.id));
+  }
+  return {h1, h2, dir.files.size(), dir.subdirs.size()};
+}
+
 bool IsStatCandidate(ScanRoot root, const git_index_entry* entry, const Stat& st,
                      const ScanOpts& opts, std::vector<StatCandidate>& stat_candidates) {
   // An existing gitlink directory without .git is uninitialized. Probe on every query:
   // initializing a submodule need not change its parent directory's listing.
   if (entry->mode == GIT_FILEMODE_COMMIT && S_ISDIR(st.st_mode)) {
+    if (opts.skip_gitlinks) return false;
 #ifdef _WIN32
     std::wstring path = root;
     AppendWidePath(path, StringView(entry->path));
@@ -232,7 +269,7 @@ std::vector<const char*> ScanDirs(git_index* index, const std::wstring& root,
       if (!matched) {
         StringView basename(entry);
         if (entry[-1] == DT_DIR) entry[basename.len++] = '/';
-        if (!str.Eq(basename, StringView(".git/"))) {
+        if (!IsDotGitEntry(str, dir, basename)) {
           const char* path = dir.arena.StrCat(dir.path, basename);
           LOG(DEBUG) << "Dirty candidate (new): " << Print(path);
           dir.unmatched.push_back(path);
@@ -448,7 +485,7 @@ std::vector<const char*> ScanDirs(git_index* index, int root_fd, IndexDir* const
       if (!matched) {
         StringView basename(entry);
         if (entry[-1] == DT_DIR) entry[basename.len++] = '/';
-        if (str.Eq(basename, StringView(".git/"))) continue;
+        if (IsDotGitEntry(str, dir, basename)) continue;
         char* path = dir.arena.StrCat(dir.path, basename);
         dir.unmatched.push_back(path);
         AddCandidate("new", path);
@@ -555,7 +592,7 @@ void ScanDirFsm(int dir_fd, IndexDir& dir, const RepoCaps& caps, bool include_un
     if (!matched) {
       StringView basename(entry);
       if (entry[-1] == DT_DIR) entry[basename.len++] = '/';
-      if (str.Eq(basename, StringView(".git/"))) continue;
+      if (IsDotGitEntry(str, dir, basename)) continue;
       dir.unmatched.push_back(dir.arena.StrCat(dir.path, basename));
     }
   }
@@ -654,7 +691,7 @@ RepoCaps::RepoCaps(git_repository* repo, git_index* index) {
              << "precompose_unicode = " << std::boolalpha << precompose_unicode;
 }
 
-Index::Index(git_repository* repo, git_index* index)
+Index::Index(git_repository* repo, git_index* index, std::unique_ptr<Index> prev)
     : dirs_(&arena_),
       splits_(&arena_),
       git_index_(index),
@@ -666,6 +703,7 @@ Index::Index(git_repository* repo, git_index* index)
 #endif
   size_t total_weight = InitDirs(index);
   InitSplits(total_weight);
+  if (prev) ReuseFrom(std::move(prev));
 }
 
 Index::~Index() {
@@ -688,6 +726,7 @@ size_t Index::InitDirs(git_index* index) {
     if (!std::is_sorted(top->subdirs.begin(), top->subdirs.end(), str.Lt)) {
       StrSort(top->subdirs.begin(), top->subdirs.end(), str.case_sensitive);
     }
+    top->fingerprint = ComputeDirFingerprint(*top);
     total_weight += Weight(*top);
     dirs_.push_back(top);
     stack.pop();
@@ -704,10 +743,13 @@ size_t Index::InitDirs(git_index* index) {
 
     for (const char* p = entry->path + common_len; (p = std::strchr(p, '/')); ++p) {
       IndexDir* top = stack.top();
-      StringView subdir(entry->path + top->path.len, p);
+      size_t path_len = static_cast<size_t>(p - entry->path + 1);
+      // Copy directory paths into arena_ so they remain valid if git_index_ is reloaded.
+      char* path_copy = arena_.StrDup(entry->path, path_len);
+      StringView subdir(path_copy + top->path.len, path_len - top->path.len - 1);
       top->subdirs.push_back(subdir);
       IndexDir* dir = arena_.DirectInit<IndexDir>(&arena_);
-      dir->path = StringView(entry->path, p - entry->path + 1);
+      dir->path = StringView(path_copy, path_len);
       dir->basename = subdir;
       dir->depth = stack.size();
       CHECK(dir->path.ptr[dir->path.len - 1] == '/');
@@ -726,6 +768,69 @@ size_t Index::InitDirs(git_index* index) {
   std::reverse(dirs_.begin(), dirs_.end());
 
   return total_weight;
+}
+
+void Index::ReuseFrom(std::unique_ptr<Index> prev) {
+  if (!prev || !(caps_ == prev->caps_)) return;
+#ifdef _WIN32
+  if (prev->dirs_by_id_.empty()) return;
+  std::unordered_map<std::string, IndexDir*> prev_dirs;
+  prev_dirs.reserve(prev->dirs_.size());
+  for (IndexDir* d : prev->dirs_) {
+    prev_dirs.emplace(std::string(d->path.ptr, d->path.len), d);
+  }
+  journal_ = std::move(prev->journal_);
+  dirs_by_id_.reserve(dirs_.size());
+  size_t reused = 0;
+  for (IndexDir* dir : dirs_) {
+    auto it = prev_dirs.find(std::string(dir->path.ptr, dir->path.len));
+    if (it == prev_dirs.end()) continue;
+    IndexDir* old = it->second;
+    if (!old->listed) continue;
+    // Keep the previous NTFS file ID in dirs_by_id_ even when this directory will be re-listed,
+    // so MarkChangedDirs() still observes a directory rename/move affecting its subtree.
+    dir->id = old->id;
+    dir->listed = true;
+    dirs_by_id_.emplace(dir->id.file, dir);
+    if (!old->changed && old->candidates.empty() && old->modified.empty() &&
+        dir->fingerprint == old->fingerprint) {
+      dir->changed = false;
+      dir->arena = std::move(old->arena);
+      dir->unmatched = std::move(old->unmatched);
+      ++reused;
+    } else {
+      dir->changed = true;
+    }
+  }
+  LOG(INFO) << "Reused " << reused << " of " << dirs_.size()
+            << " cached directory listings across index reload";
+#else
+  if (!prev->fsm_active_ || fsm_ipc_path_ != prev->fsm_ipc_path_) return;
+  std::unordered_map<std::string, IndexDir*> prev_dirs;
+  prev_dirs.reserve(prev->dirs_.size());
+  for (IndexDir* d : prev->dirs_) {
+    prev_dirs.emplace(std::string(d->path.ptr, d->path.len), d);
+  }
+  fsmonitor_ = std::move(prev->fsmonitor_);
+  fsm_active_ = true;
+  size_t reused = 0;
+  for (IndexDir* dir : dirs_) {
+    auto it = prev_dirs.find(std::string(dir->path.ptr, dir->path.len));
+    if (it == prev_dirs.end()) continue;
+    IndexDir* old = it->second;
+    if (old->fsm_cached && !old->fsm_changed && old->fsm_candidates.empty() &&
+        old->fsm_modified.empty() && dir->fingerprint == old->fingerprint) {
+      dir->fsm_cached = true;
+      dir->fsm_changed = false;
+      dir->fsm_untracked_valid = old->fsm_untracked_valid;
+      dir->arena = std::move(old->arena);
+      dir->unmatched = std::move(old->unmatched);
+      ++reused;
+    }
+  }
+  LOG(INFO) << "fsmonitor: reused " << reused << " of " << dirs_.size()
+            << " cached directories across index reload";
+#endif
 }
 
 void Index::InitSplits(size_t total_weight) {

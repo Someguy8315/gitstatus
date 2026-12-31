@@ -92,13 +92,16 @@ class Repo {
   ~Repo();
 
   git_repository* repo() const { return repo_; }
+  git_index* git_index_ptr() const { return git_index_; }
 
   // One history walk per repository. Only the submodule scanner accesses it,
   // and duplicate Repo pointers are scanned serially.
   struct Description {
-    std::string key;
+    std::string tag_key;
+    std::string all_key;
     std::unique_ptr<git_describe_result, decltype(&git_describe_result_free)> result{
         nullptr, git_describe_result_free};
+    std::string text;
   };
   Description& description() { return description_; }
 
@@ -112,7 +115,8 @@ class Repo {
 
   // Head can be null, in which case has_staged will be false.
   IndexStats GetIndexStats(const git_oid* head, git_config* cfg, bool collect_paths = false,
-                           bool want_unstaged = true, bool want_untracked = true);
+                           bool want_unstaged = true, bool want_untracked = true,
+                           bool skip_gitlinks = false);
 
   // Returns gitlink (submodule) entries recorded in the index.
   const std::vector<Gitlink>& GetGitlinks(bool refresh = true);
@@ -186,6 +190,7 @@ class Repo {
   CommitMessage commit_msg_;
 
   std::unique_ptr<Index> index_;
+  std::unique_ptr<Index> prev_index_;
   VerifiedFiles verified_;
 
   // Paths of the unstaged changes found by the current dirty scan.

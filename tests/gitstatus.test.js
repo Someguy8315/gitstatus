@@ -917,14 +917,35 @@ test('::git and ::eol control commands', { timeout: 60000 }, async (t) => {
   assert.equal(zNoFlag.kind, 'R');
   assert.ok(zNoFlag.fields.includes('submodule.a.ignore=dirty'));
 
-  // Dirty file -> diff --name-only direct, diff --stat narrowed, add -u narrowed, foreach -j -> E.
+  // Dirty file -> diff / --stat / --numstat / --shortstat / --name-status / pathspec direct;
+  // unsupported format (--raw) narrowed, add -u narrowed, foreach -j -> E.
   writeFileSync(join(repo, 'f.txt'), 'changed\n');
-  const diffNames = await queryGit(repo, 'ewp', 'diff', '--name-status');
-  assert.equal(diffNames.kind, 'D');
-  assert.equal(diffNames.body.toString('utf8'), git(repo, 'diff', '--name-status'));
-  const diffStat = await queryGit(repo, 'ewp', 'diff', '--stat');
-  assert.equal(diffStat.kind, 'R');
-  assert.deepEqual(diffStat.fields, ['--literal-pathspecs', 'diff', '--stat', '--ignore-submodules=dirty', '--', 'f.txt']);
+  for (const args of [
+    ['diff'],
+    ['diff', '--color=always'],
+    ['diff', '-U1'],
+    ['diff', '--stat'],
+    ['diff', '--numstat'],
+    ['diff', '--shortstat'],
+    ['diff', '--name-status'],
+    ['diff', 'f.txt'],
+    ['diff', '--', 'f.txt'],
+  ]) {
+    const r = await queryGit(repo, 'ewp', ...args);
+    assert.equal(r.kind, 'D', `expected D for git ${args.join(' ')}`);
+    assert.equal(r.body.toString('utf8'), git(repo, ...args), `mismatch for git ${args.join(' ')}`);
+  }
+  const diffRaw = await queryGit(repo, 'ewp', 'diff', '--raw');
+  assert.equal(diffRaw.kind, 'R');
+  assert.deepEqual(diffRaw.fields, ['--literal-pathspecs', 'diff', '--raw', '--ignore-submodules=dirty', '--', 'f.txt']);
+  // Dirty submodule content -> direct patch, --stat, --numstat, --shortstat.
+  writeFileSync(join(repo, 'a', 'f.txt'), 'sub-dirty\n');
+  for (const args of [['diff'], ['diff', '--stat'], ['diff', '--numstat'], ['diff', '--shortstat']]) {
+    const r = await queryGit(repo, 'ewp', ...args);
+    assert.equal(r.kind, 'D', `expected D (dirty sub) for git ${args.join(' ')}`);
+    assert.equal(r.body.toString('utf8'), git(repo, ...args), `mismatch (dirty sub) for git ${args.join(' ')}`);
+  }
+  git(join(repo, 'a'), 'checkout', '--', 'f.txt');
   const addU = await queryGit(repo, 'ewp', 'add', '-u');
   assert.equal(addU.kind, 'R');
   assert.deepEqual(addU.fields, ['--literal-pathspecs', 'add', '-u', '--', 'f.txt']);
@@ -1035,9 +1056,81 @@ test('::git and ::eol control commands', { timeout: 60000 }, async (t) => {
       await checkDirect('status', '-s');
       await checkDirect('diff', '--name-status');
     }
+
+    // Direct diff edge cases: empty staged file, no-newline-at-EOF, -w empty diff, skip-worktree status, detached tag branch.
+    renameSync(join(fsmRepo, 'a', 'b_moved'), join(fsmRepo, 'a', 'b'));
+    git(fsmRepo, 'reset', '--hard', '-q');
+    rmSync(join(fsmRepo, 'a', 'newdir'), { recursive: true, force: true });
+    rmSync(join(fsmRepo, 'a', 'u1.txt'), { force: true });
+    writeFileSync(join(fsmRepo, 'empty.txt'), '');
+    git(fsmRepo, 'add', 'empty.txt');
+    await checkDirect('diff', '--cached');
+    await checkDirect('diff', '--cached', '--stat');
+    await checkDirect('diff', '--cached', '--numstat');
+    await checkDirect('diff', '--cached', '--shortstat');
+    git(fsmRepo, 'reset', '-q', 'empty.txt');
+    rmSync(join(fsmRepo, 'empty.txt'));
+    writeFileSync(join(fsmRepo, 'root.txt'), 'root', 'utf8'); // no trailing newline
+    await checkDirect('diff');
+    await checkDirect('diff', '--color=always');
+    git(fsmRepo, 'checkout', '--', 'root.txt');
+    git(fsmRepo, 'update-index', '--skip-worktree', 'root.txt');
+    await checkDirect('status');
+    git(fsmRepo, 'update-index', '--no-skip-worktree', 'root.txt');
+    git(fsmRepo, 'tag', 'v1.0');
+    git(fsmRepo, 'checkout', '-q', 'v1.0');
+    await checkDirect('branch');
+    git(fsmRepo, 'checkout', '-q', 'main');
   } finally {
     if (!windows) {
       try { git(fsmRepo, 'fsmonitor--daemon', 'stop'); } catch {}
+    }
+  }
+
+  // On Windows NTFS, verify ChangeJournal steady-state reuse, diff --cached skipping Listing,
+  // and directory cache reuse across `git add` index reloads.
+  if (windows) {
+    let logs = '';
+    const infoDaemon = spawn(binary, ['-s', '-1', '-u', '-1', '-c', '-1', '-d', '-1', '-t', '4', '-v', 'INFO'], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env,
+    });
+    infoDaemon.stderr.on('data', chunk => { logs += chunk.toString('utf8'); });
+    let infoBuf = Buffer.alloc(0);
+    const infoQuery = (id, ...args) => new Promise((res, rej) => {
+      const onData = chunk => {
+        infoBuf = Buffer.concat([infoBuf, chunk]);
+        const idx = infoBuf.indexOf(0x1e);
+        if (idx === -1) return;
+        infoDaemon.stdout.off('data', onData);
+        const rec = infoBuf.subarray(0, idx);
+        infoBuf = infoBuf.subarray(idx + 1);
+        res(rec.toString('utf8'));
+      };
+      infoDaemon.stdout.on('data', onData);
+      infoDaemon.once('error', rej);
+      infoDaemon.stdin.write([id, '::git', fsmRepo.replace(/\\/g, '/'), 'ewp', ...args].join('\x1f') + '\x1e');
+    });
+    try {
+      await infoQuery('i1', 'status', '-s');
+      logs = '';
+      await infoQuery('i2', 'diff');
+      assert.match(logs, /Listing 0 of \d+ directories/);
+      logs = '';
+      await infoQuery('i3', 'status', '-s');
+      assert.match(logs, /Listing 0 of \d+ directories/);
+      logs = '';
+      await infoQuery('i4', 'diff', '--cached');
+      assert.doesNotMatch(logs, /Listing \d+ of \d+ directories/);
+      writeFileSync(join(fsmRepo, 'root.txt'), 'reloaded\n');
+      git(fsmRepo, 'add', 'root.txt');
+      logs = '';
+      await infoQuery('i5', 'diff');
+      assert.match(logs, /Reused \d+ of \d+ cached directory listings across index reload/);
+      assert.match(logs, /Listing 1 of \d+ directories/);
+    } finally {
+      infoDaemon.stdin.end();
+      await once(infoDaemon, 'exit');
     }
   }
 });

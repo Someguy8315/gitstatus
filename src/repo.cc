@@ -178,7 +178,12 @@ void Repo::RefreshIndex() {
       staged_changes_.clear();
       gitlinks_cached_ = false;
       gitlinks_.clear();
-      index_.reset();
+      if (error) {
+        prev_index_.reset();
+        index_.reset();
+      } else if (index_) {
+        prev_index_ = std::move(index_);
+      }
     }
     VERIFY(!error) << GitError();
   } else {
@@ -215,8 +220,14 @@ const std::vector<Gitlink>& Repo::GetGitlinks(bool refresh) {
 }
 
 IndexStats Repo::GetIndexStats(const git_oid* head, git_config* cfg, bool collect_paths,
-                               bool want_unstaged, bool want_untracked) {
+                               bool want_unstaged, bool want_untracked, bool skip_gitlinks) {
   ON_SCOPE_EXIT(this, orig_lim = lim_) { lim_ = orig_lim; };
+  if (collect_paths) {
+    lim_.max_num_staged = std::numeric_limits<size_t>::max();
+    lim_.max_num_conflicted = std::numeric_limits<size_t>::max();
+    lim_.max_num_unstaged = std::numeric_limits<size_t>::max();
+    lim_.max_num_untracked = std::numeric_limits<size_t>::max();
+  }
   if (!want_unstaged) lim_.max_num_unstaged = 0;
   if (!want_untracked) lim_.max_num_untracked = 0;
   auto Off = [&](const char* name) {
@@ -315,13 +326,14 @@ IndexStats Repo::GetIndexStats(const git_oid* head, git_config* cfg, bool collec
 
   if (index_size <= lim_.dirty_max_index_size &&
       (lim_.max_num_unstaged || lim_.max_num_untracked)) {
-    if (!index_) index_ = std::make_unique<Index>(repo_, git_index_);
+    if (!index_) index_ = std::make_unique<Index>(repo_, git_index_, std::move(prev_index_));
     int use_fsmonitor = 0;
     if (git_config_get_bool(&use_fsmonitor, cfg, "core.fsmonitor") != 0) use_fsmonitor = 0;
     dirty_candidates = index_->GetDirtyCandidates({.include_untracked = lim_.max_num_untracked > 0,
                                                    .untracked_cache = Load(untracked_cache_),
                                                    .verified = &verified_,
-                                                   .use_fsmonitor = use_fsmonitor != 0},
+                                                   .use_fsmonitor = use_fsmonitor != 0,
+                                                   .skip_gitlinks = skip_gitlinks},
                                                   stat_candidates);
     if (dirty_candidates.empty()) {
       LOG(INFO) << "Clean repo: no dirty candidates";

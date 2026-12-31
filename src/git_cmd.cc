@@ -910,7 +910,7 @@ void DoSkipCleanSubmodules(const Options& opts, RepoCache& cache, Repo* repo, gi
   const RepoHints* hints = precomputed_hints;
   if (!hints) {
     std::vector<SubmoduleResult> subs =
-        ScanSubmodules(opts, cache, repo, workdir, false, true, false, false);
+        ScanSubmodules(opts, cache, repo, workdir, false, true, false, false, false);
     local_hints = ComputeHints(cfg, workdir, subs);
     hints = &local_hints;
   }
@@ -1028,7 +1028,13 @@ bool HandleBranch(Repo* repo, git_config* cfg, const git_oid* head_target,
       ReplyDone(req_id, 0, "", out);
       return true;
     }
-    if (branch.empty()) return false;  // Detached HEAD description comes from reflog.
+    std::string detached_tag;
+    if (branch.empty()) {
+      if (!RepoState(repo->repo()).empty()) return false;
+      std::string exact_tag = repo->GetTagName(head_target).get();
+      if (!CheckedOutTag(repo->repo(), git_oid_tostr_s(head_target), exact_tag)) return false;
+      detached_tag = std::move(exact_tag);
+    }
     git_branch_iterator* iter = nullptr;
     if (git_branch_iterator_new(&iter, repo->repo(), GIT_BRANCH_LOCAL) != 0) return false;
     ON_SCOPE_EXIT(=) { git_branch_iterator_free(iter); };
@@ -1042,8 +1048,17 @@ bool HandleBranch(Repo* repo, git_config* cfg, const git_oid* head_target,
     }
     std::sort(names.begin(), names.end());
     std::string payload;
+    if (!detached_tag.empty()) {
+      payload.append("* ");
+      if (tty) payload.append(kGreen);
+      payload.append("(HEAD detached at ");
+      payload.append(detached_tag);
+      payload.push_back(')');
+      if (tty) payload.append(kReset);
+      payload.push_back('\n');
+    }
     for (const std::string& b : names) {
-      if (b == branch) {
+      if (detached_tag.empty() && b == branch) {
         payload.append("* ");
         if (tty) payload.append(kGreen);
         payload.append(b);
@@ -1402,12 +1417,14 @@ bool HandleStatus(const Options& opts, RepoCache& cache, Repo* repo, git_config*
     return false;
   }
 
-  IndexStats stats =
-      repo->GetIndexStats(head_target, cfg, true, true, untracked_mode != Untracked::kNo);
-  std::vector<SubmoduleResult> subs;
   bool scan_subs = FileExists(workdir + "/.gitmodules");
+  bool want_untracked = untracked_mode != Untracked::kNo;
+  IndexStats stats =
+      repo->GetIndexStats(head_target, cfg, true, true, want_untracked, scan_subs);
+  std::vector<SubmoduleResult> subs;
   if (scan_subs) {
-    subs = ScanSubmodules(opts, cache, repo, workdir, true, true, false, false);
+    subs = ScanSubmodules(opts, cache, repo, workdir, true, true, false, false, false,
+                          want_untracked);
   }
   hints_out = ComputeHints(cfg, workdir, subs);
   hints_ready = true;
@@ -1420,7 +1437,8 @@ bool HandleStatus(const Options& opts, RepoCache& cache, Repo* repo, git_config*
   if (stats.num_conflicted > 0 || !action.empty()) return false;
   if (stats.num_staged_new > 0 && stats.num_staged_deleted > 0) return false;
   if (fmt == Format::kLong) {
-    if (stats.num_skip_worktree > 0) return false;
+    int sparse = 0;
+    if (git_config_get_bool(&sparse, cfg, "core.sparsecheckout") == 0 && sparse) return false;
     const char* gitdir = git_repository_path(repo->repo());
     if (gitdir && FileExists(std::string(gitdir) + "info/sparse-checkout")) return false;
   }
@@ -1750,8 +1768,452 @@ bool HandleStatus(const Options& opts, RepoCache& cache, Repo* repo, git_config*
   return true;
 }
 
+bool HasPlainDiffRenderConfig(git_config* cfg) {
+  struct State {
+    bool ok = true;
+  } st;
+  auto cb = [](const git_config_entry* entry, void* payload) -> int {
+    auto* s = static_cast<State*>(payload);
+    if (!entry || !entry->name) return 0;
+    std::string key = ToLowerAscii(entry->name);
+    std::string val = entry->value ? ToLowerAscii(entry->value) : "";
+    if (StartsWith(key, "diff.")) {
+      // Allow per-driver keys `diff.<driver>.<opt>` (e.g. Git for Windows's
+      // `diff.astextplain.textconv`); per-file gitattributes reject any file using a driver.
+      if (key.find('.', 5) == std::string::npos) s->ok = false;
+    } else if (key == "color.diff") {
+      if (val != "auto" && val != "true") s->ok = false;
+    } else if (StartsWith(key, "color.diff.")) {
+      s->ok = false;
+    } else if (key == "core.whitespace") {
+      if (!val.empty()) s->ok = false;
+    } else if (key == "core.quotepath") {
+      if (val == "false" || val == "0" || val == "no" || val == "off") s->ok = false;
+    }
+    return s->ok ? 0 : GIT_EUSER;
+  };
+  int rc = git_config_foreach_match(
+      cfg, "^(diff\\.|color\\.diff(\\.|$)|core\\.(whitespace|quotepath)$)", cb, &st);
+  return st.ok && (rc == 0 || rc == GIT_EUSER);
+}
+
+enum class DiffOutMode { kPatch, kStat, kNumstat, kShortstat };
+
+struct DiffSubEntry {
+  const SubmoduleResult* sub = nullptr;
+  bool new_commits = false;
+  bool dirty_content = false;
+};
+
+std::string FormatOctalMode(uint16_t mode) {
+  char buf[16];
+  std::snprintf(buf, sizeof(buf), "%06o", static_cast<unsigned>(mode));
+  return std::string(buf);
+}
+
+size_t DecimalDigits(size_t n) {
+  size_t d = 1;
+  while (n >= 10) {
+    n /= 10;
+    ++d;
+  }
+  return d;
+}
+
+std::string FormatStatSummary(size_t files, size_t ins, size_t del) {
+  std::string s = " " + std::to_string(files) + (files == 1 ? " file changed" : " files changed");
+  if (ins > 0 || del == 0) {
+    s += ", " + std::to_string(ins) + (ins == 1 ? " insertion(+)" : " insertions(+)");
+  }
+  if (del > 0 || ins == 0) {
+    s += ", " + std::to_string(del) + (del == 1 ? " deletion(-)" : " deletions(-)");
+  }
+  s.push_back('\n');
+  return s;
+}
+
+// Renders plain `git diff` / `git diff --cached` (unified patch, --stat, --numstat, --shortstat)
+// directly via libgit2 without spawning `git.exe`. Returns false on any non-plain or edge case so
+// the caller falls back to `R` / `F` transparently.
+bool TryRenderDirectDiff(Repo* repo, git_config* cfg, const git_oid* head_target, bool cached,
+                         DiffOutMode mode, bool color, bool tty, uint32_t context_lines,
+                         uint32_t xdiff_flags, const std::map<std::string, char>& dirty,
+                         const std::unordered_map<std::string, DiffSubEntry>& sub_dirty,
+                         std::string& payload_out) {
+  constexpr size_t kMaxDirectDiffFiles = 32;
+  constexpr size_t kMaxDirectDiffBytes = 512 * 1024;
+  if (dirty.size() > kMaxDirectDiffFiles) return false;
+  if (!HasPlainDiffRenderConfig(cfg)) return false;
+
+  std::vector<const char*> file_paths;
+  file_paths.reserve(dirty.size());
+  for (const auto& kv : dirty) {
+    if (!IsPlainAsciiPath(kv.first)) return false;
+    auto sit = sub_dirty.find(kv.first);
+    if (sit != sub_dirty.end()) {
+      // Moved submodule commits in patch mode need parent-repo OID abbreviation matching Git.
+      if (mode == DiffOutMode::kPatch && sit->second.new_commits) return false;
+      continue;
+    }
+    const char* attr_names[] = {"diff", "binary", "filter"};
+    const char* attr_vals[3] = {};
+    if (git_attr_get_many(attr_vals, repo->repo(), 0, kv.first.c_str(), 3, attr_names) != 0) {
+      return false;
+    }
+    git_attr_value_t dv = git_attr_value(attr_vals[0]);
+    if (dv == GIT_ATTR_VALUE_STRING || dv == GIT_ATTR_VALUE_FALSE) return false;
+    if (git_attr_value(attr_vals[1]) == GIT_ATTR_VALUE_TRUE) return false;
+    if (git_attr_value(attr_vals[2]) == GIT_ATTR_VALUE_STRING) return false;
+    file_paths.push_back(kv.first.c_str());
+  }
+
+  git_diff* diff = nullptr;
+  ON_SCOPE_EXIT(&) {
+    if (diff) git_diff_free(diff);
+  };
+  if (!file_paths.empty()) {
+    git_index* owned_index = nullptr;
+    git_index* index = repo->git_index_ptr();
+    if (!index) {
+      if (git_repository_index(&owned_index, repo->repo()) != 0) return false;
+      index = owned_index;
+    }
+    ON_SCOPE_EXIT(=) {
+      if (owned_index) git_index_free(owned_index);
+    };
+    StrSort(file_paths.begin(), file_paths.end(), IsCaseSensitive(index));
+
+    git_diff_options dopt = GIT_DIFF_OPTIONS_INIT;
+    dopt.flags = GIT_DIFF_DISABLE_PATHSPEC_MATCH | GIT_DIFF_INDENT_HEURISTIC | xdiff_flags;
+    dopt.context_lines = context_lines;
+    dopt.ignore_submodules = GIT_SUBMODULE_IGNORE_ALL;
+    dopt.range_start = file_paths.front();
+    dopt.range_end = file_paths.back();
+    dopt.pathspec.strings = const_cast<char**>(file_paths.data());
+    dopt.pathspec.count = file_paths.size();
+
+    if (cached) {
+      if (!head_target) return false;
+      git_commit* commit = nullptr;
+      if (git_commit_lookup(&commit, repo->repo(), head_target) != 0) return false;
+      ON_SCOPE_EXIT(=) { git_commit_free(commit); };
+      git_tree* tree = nullptr;
+      if (git_commit_tree(&tree, commit) != 0) return false;
+      ON_SCOPE_EXIT(=) { git_tree_free(tree); };
+      if (git_diff_tree_to_index(&diff, repo->repo(), tree, index, &dopt) != 0) return false;
+    } else {
+      if (git_diff_index_to_workdir(&diff, repo->repo(), index, &dopt) != 0) return false;
+    }
+  }
+
+  struct Item {
+    std::string path;
+    bool is_sub = false;
+    DiffSubEntry sub;
+    size_t delta_idx = 0;
+  };
+  std::vector<Item> items;
+  items.reserve(dirty.size());
+  for (const auto& kv : sub_dirty) {
+    if (dirty.count(kv.first)) items.push_back({kv.first, true, kv.second, 0});
+  }
+  if (diff) {
+    size_t ndeltas = git_diff_num_deltas(diff);
+    for (size_t i = 0; i != ndeltas; ++i) {
+      const git_diff_delta* d = git_diff_get_delta(diff, i);
+      if (!d) return false;
+      const char* p = (d->new_file.path && *d->new_file.path) ? d->new_file.path : d->old_file.path;
+      if (!p) return false;
+      items.push_back({p, false, {}, i});
+    }
+  }
+  std::sort(items.begin(), items.end(),
+            [](const Item& a, const Item& b) { return a.path < b.path; });
+
+  if (mode != DiffOutMode::kPatch) {
+    struct StatRow {
+      std::string shown;
+      size_t ins = 0;
+      size_t del = 0;
+      bool is_binary = false;
+    };
+    std::vector<StatRow> rows;
+    rows.reserve(items.size());
+    size_t total_ins = 0;
+    size_t total_del = 0;
+
+    for (const Item& item : items) {
+      std::string shown = QuoteIfNeeded(item.path, false);
+      if (item.is_sub) {
+        size_t ins = item.sub.new_commits ? 1 : 0;
+        size_t del = item.sub.new_commits ? 1 : 0;
+        rows.push_back({std::move(shown), ins, del, false});
+        total_ins += ins;
+        total_del += del;
+        continue;
+      }
+      const git_diff_delta* d = git_diff_get_delta(diff, item.delta_idx);
+      if (d->status != GIT_DELTA_MODIFIED && d->status != GIT_DELTA_ADDED &&
+          d->status != GIT_DELTA_DELETED) {
+        return false;
+      }
+      if (d->old_file.mode == GIT_FILEMODE_LINK || d->new_file.mode == GIT_FILEMODE_LINK ||
+          d->old_file.mode == GIT_FILEMODE_COMMIT || d->new_file.mode == GIT_FILEMODE_COMMIT) {
+        return false;
+      }
+      if (d->status == GIT_DELTA_MODIFIED && d->old_file.mode != d->new_file.mode) return false;
+
+      git_patch* patch = nullptr;
+      if (git_patch_from_diff(&patch, diff, item.delta_idx) != 0 || !patch) return false;
+      ON_SCOPE_EXIT(=) { git_patch_free(patch); };
+      const git_diff_delta* pd = git_patch_get_delta(patch);
+      if (pd->flags & GIT_DIFF_FLAG_BINARY) {
+        if (mode != DiffOutMode::kNumstat) return false;
+        rows.push_back({std::move(shown), 0, 0, true});
+        continue;
+      }
+      size_t ctx = 0, ins = 0, del = 0;
+      if (git_patch_line_stats(&ctx, &ins, &del, patch) != 0) return false;
+      size_t nhunks = git_patch_num_hunks(patch);
+      if (d->status == GIT_DELTA_MODIFIED && nhunks == 0 && ins == 0 && del == 0) continue;
+      rows.push_back({std::move(shown), ins, del, false});
+      total_ins += ins;
+      total_del += del;
+    }
+
+    if (rows.empty()) {
+      payload_out.clear();
+      return true;
+    }
+    if (mode == DiffOutMode::kNumstat) {
+      std::string out;
+      for (const StatRow& r : rows) {
+        if (r.is_binary) {
+          out.append("-\t-\t");
+        } else {
+          out.append(std::to_string(r.ins));
+          out.push_back('\t');
+          out.append(std::to_string(r.del));
+          out.push_back('\t');
+        }
+        out.append(r.shown);
+        out.push_back('\n');
+      }
+      payload_out = std::move(out);
+      return true;
+    }
+    if (mode == DiffOutMode::kShortstat) {
+      payload_out = FormatStatSummary(rows.size(), total_ins, total_del);
+      return true;
+    }
+    // DiffOutMode::kStat: only render when no path truncation or bar scaling occurs.
+    size_t max_name = 0;
+    size_t max_change = 0;
+    for (const StatRow& r : rows) {
+      if (r.shown.size() > max_name) max_name = r.shown.size();
+      if (r.ins + r.del > max_change) max_change = r.ins + r.del;
+    }
+    if (max_name > 38) return false;
+    size_t num_width = DecimalDigits(max_change);
+    int limit_width = tty ? 60 : 80;
+    int graph_width =
+        limit_width - static_cast<int>(max_name) - static_cast<int>(num_width) - 6;
+    if (graph_width < 1 || static_cast<int>(max_change) > graph_width) return false;
+
+    std::string out;
+    for (const StatRow& r : rows) {
+      out.push_back(' ');
+      out.append(r.shown);
+      out.append(max_name - r.shown.size(), ' ');
+      out.append(" | ");
+      size_t chg = r.ins + r.del;
+      std::string num = std::to_string(chg);
+      if (num.size() < num_width) out.append(num_width - num.size(), ' ');
+      out.append(num);
+      if (chg > 0) {
+        out.push_back(' ');
+        if (r.ins > 0) {
+          if (color) out.append(kGreen);
+          out.append(r.ins, '+');
+          if (color) out.append(kReset);
+        }
+        if (r.del > 0) {
+          if (color) out.append(kRed);
+          out.append(r.del, '-');
+          if (color) out.append(kReset);
+        }
+      }
+      out.push_back('\n');
+    }
+    out.append(FormatStatSummary(rows.size(), total_ins, total_del));
+    payload_out = std::move(out);
+    return true;
+  }
+
+  // DiffOutMode::kPatch
+  git_odb* odb = nullptr;
+  if (git_repository_odb(&odb, repo->repo()) != 0) odb = nullptr;
+  ON_SCOPE_EXIT(&) {
+    if (odb) git_odb_free(odb);
+  };
+  unsigned abbrev_width = AbbrevWidth(repo->repo(), cfg);
+
+  std::string out;
+  auto EmitHeader = [&](const std::string& line) {
+    if (color) out.append("\x1b[1m");
+    out.append(line);
+    if (color) out.append(kReset);
+    out.push_back('\n');
+  };
+
+  for (const Item& item : items) {
+    std::string shown = QuoteIfNeeded(item.path, false);
+    if (item.is_sub) {
+      // Dirty same-commit submodule (new_commits was already rejected for kPatch above).
+      if (!item.sub.sub || item.sub.sub->expected_oid.empty() || item.sub.sub->head_oid.empty()) {
+        return false;
+      }
+      EmitHeader("diff --git a/" + shown + " b/" + shown);
+      EmitHeader("--- a/" + shown);
+      EmitHeader("+++ b/" + shown);
+      if (color) out.append("\x1b[36m");
+      out.append("@@ -1 +1 @@");
+      if (color) out.append(kReset);
+      out.push_back('\n');
+      if (color) out.append(kRed);
+      out.append("-Subproject commit ");
+      out.append(item.sub.sub->expected_oid);
+      if (color) out.append(kReset);
+      out.push_back('\n');
+      if (color) out.append("\x1b[32m+\x1b[m\x1b[32m");
+      else out.push_back('+');
+      out.append("Subproject commit ");
+      out.append(item.sub.sub->head_oid);
+      out.append("-dirty");
+      if (color) out.append(kReset);
+      out.push_back('\n');
+      if (out.size() > kMaxDirectDiffBytes) return false;
+      continue;
+    }
+
+    const git_diff_delta* d = git_diff_get_delta(diff, item.delta_idx);
+    if (d->status != GIT_DELTA_MODIFIED && d->status != GIT_DELTA_ADDED &&
+        d->status != GIT_DELTA_DELETED) {
+      return false;
+    }
+    if (d->old_file.mode == GIT_FILEMODE_LINK || d->new_file.mode == GIT_FILEMODE_LINK ||
+        d->old_file.mode == GIT_FILEMODE_COMMIT || d->new_file.mode == GIT_FILEMODE_COMMIT) {
+      return false;
+    }
+    if (d->status == GIT_DELTA_MODIFIED && d->old_file.mode != d->new_file.mode) return false;
+
+    git_patch* patch = nullptr;
+    if (git_patch_from_diff(&patch, diff, item.delta_idx) != 0 || !patch) return false;
+    ON_SCOPE_EXIT(=) { git_patch_free(patch); };
+    const git_diff_delta* pd = git_patch_get_delta(patch);
+    if (pd->flags & GIT_DIFF_FLAG_BINARY) return false;
+
+    size_t nhunks = git_patch_num_hunks(patch);
+    if (pd->status == GIT_DELTA_MODIFIED && nhunks == 0) continue;
+
+    if (pd->status != GIT_DELTA_DELETED && git_oid_is_zero(&pd->new_file.id)) return false;
+    if (pd->status != GIT_DELTA_ADDED && git_oid_is_zero(&pd->old_file.id)) return false;
+    std::string old_hex = git_oid_is_zero(&pd->old_file.id)
+                              ? std::string(abbrev_width, '0')
+                              : ShortOid(odb, pd->old_file.id, abbrev_width);
+    std::string new_hex = git_oid_is_zero(&pd->new_file.id)
+                              ? std::string(abbrev_width, '0')
+                              : ShortOid(odb, pd->new_file.id, abbrev_width);
+
+    EmitHeader("diff --git a/" + shown + " b/" + shown);
+    if (pd->status == GIT_DELTA_ADDED) {
+      EmitHeader("new file mode " + FormatOctalMode(pd->new_file.mode));
+      EmitHeader("index " + old_hex + ".." + new_hex);
+    } else if (pd->status == GIT_DELTA_DELETED) {
+      EmitHeader("deleted file mode " + FormatOctalMode(pd->old_file.mode));
+      EmitHeader("index " + old_hex + ".." + new_hex);
+    } else {
+      EmitHeader("index " + old_hex + ".." + new_hex + " " + FormatOctalMode(pd->old_file.mode));
+    }
+
+    if (nhunks > 0) {
+      EmitHeader(pd->status == GIT_DELTA_ADDED ? "--- /dev/null" : ("--- a/" + shown));
+      EmitHeader(pd->status == GIT_DELTA_DELETED ? "+++ /dev/null" : ("+++ b/" + shown));
+      for (size_t h = 0; h != nhunks; ++h) {
+        const git_diff_hunk* hunk = nullptr;
+        size_t nlines = 0;
+        if (git_patch_get_hunk(&hunk, &nlines, patch, h) != 0 || !hunk) return false;
+        std::string hdr(hunk->header, hunk->header_len);
+        if (!color) {
+          out.append(hdr);
+        } else {
+          if (!hdr.empty() && hdr.back() == '\n') hdr.pop_back();
+          size_t end_at = hdr.find(" @@", 2);
+          if (end_at == std::string::npos) return false;
+          end_at += 3;
+          out.append("\x1b[36m");
+          out.append(hdr, 0, end_at);
+          out.append(kReset);
+          if (end_at < hdr.size() && hdr[end_at] == ' ') {
+            out.append(" \x1b[m");
+            out.append(hdr, end_at + 1, std::string::npos);
+            out.append(kReset);
+          }
+          out.push_back('\n');
+        }
+        for (size_t l = 0; l != nlines; ++l) {
+          const git_diff_line* line = nullptr;
+          if (git_patch_get_line_in_hunk(&line, patch, h, l) != 0 || !line) return false;
+          if (line->origin == GIT_DIFF_LINE_CONTEXT_EOFNL ||
+              line->origin == GIT_DIFF_LINE_ADD_EOFNL ||
+              line->origin == GIT_DIFF_LINE_DEL_EOFNL) {
+            out.append("\n\\ No newline at end of file");
+            if (color) out.append(kReset);
+            out.push_back('\n');
+          } else {
+            const char* p = line->content;
+            size_t len = line->content_len;
+            bool has_nl = (len > 0 && p[len - 1] == '\n');
+            size_t body_len = has_nl ? len - 1 : len;
+            if (line->origin == GIT_DIFF_LINE_ADDITION) {
+              if (color && body_len > 0 &&
+                  (p[body_len - 1] == ' ' || p[body_len - 1] == '\t' || p[body_len - 1] == '\r')) {
+                return false;  // Let Git apply whitespace-error highlighting.
+              }
+              if (color) out.append("\x1b[32m+\x1b[m\x1b[32m");
+              else out.push_back('+');
+              out.append(p, body_len);
+              if (color) out.append(kReset);
+              if (has_nl) out.push_back('\n');
+            } else if (line->origin == GIT_DIFF_LINE_DELETION) {
+              if (color) out.append(kRed);
+              out.push_back('-');
+              out.append(p, body_len);
+              if (color) out.append(kReset);
+              if (has_nl) out.push_back('\n');
+            } else if (line->origin == GIT_DIFF_LINE_CONTEXT) {
+              out.push_back(' ');
+              out.append(p, body_len);
+              if (color) out.append(kReset);
+              if (has_nl) out.push_back('\n');
+            } else {
+              return false;
+            }
+          }
+          if (out.size() > kMaxDirectDiffBytes) return false;
+        }
+      }
+    }
+    if (out.size() > kMaxDirectDiffBytes) return false;
+  }
+
+  payload_out = std::move(out);
+  return true;
+}
+
 bool HandleDiff(const Options& opts, RepoCache& cache, Repo* repo, git_config* cfg,
-                const git_oid* head_target, const std::string& workdir, const std::string& cwd_rel,
+                const git_oid* head_target, const std::string& workdir,
+                const std::string& target_dir, const std::string& cwd_rel,
                 const std::vector<std::string>& prefix_args, const std::vector<std::string>& args,
                 size_t start, bool tty, const std::string& req_id, std::string& out,
                 RepoHints& hints_out, bool& hints_ready) {
@@ -1762,13 +2224,33 @@ bool HandleDiff(const Options& opts, RepoCache& cache, Repo* repo, git_config* c
   bool explicit_ignore_sub = false;
   bool name_only = false;
   bool name_status = false;
+  bool stat_flag = false;
+  bool numstat_flag = false;
+  bool shortstat_flag = false;
+  bool patch_flag = false;
+  int color_opt = -1;  // -1=auto, 0=never, 1=always
+  uint32_t context_lines = 3;
+  uint32_t xdiff_flags = 0;
   bool other_flags = false;
+  bool other_direct_flags = false;
+  bool after_dashdash = false;
+  std::vector<std::string> raw_pathspecs;
+  std::vector<bool> pathspec_after_dd;
 
   for (size_t i = start; i < args.size(); ++i) {
     const std::string& a = args[i];
+    if (after_dashdash) {
+      raw_pathspecs.push_back(a);
+      pathspec_after_dd.push_back(true);
+      continue;
+    }
+    if (a == "--") {
+      after_dashdash = true;
+      continue;
+    }
     if (a == "--cached" || a == "--staged") {
       cached = true;
-    } else if (a == "HEAD" && !is_head) {
+    } else if (a == "HEAD" && !is_head && raw_pathspecs.empty()) {
       is_head = true;
     } else if (a == "--ignore-submodules=dirty") {
       ignore_sub = IgnoreSub::kDirty;
@@ -1783,8 +2265,61 @@ bool HandleDiff(const Options& opts, RepoCache& cache, Repo* repo, git_config* c
       name_only = true;
     } else if (a == "--name-status") {
       name_status = true;
+    } else if (a == "--stat") {
+      stat_flag = true;
+      other_flags = true;
+    } else if (a == "--numstat") {
+      numstat_flag = true;
+      other_flags = true;
+    } else if (a == "--shortstat") {
+      shortstat_flag = true;
+      other_flags = true;
+    } else if (a == "-p" || a == "--patch") {
+      patch_flag = true;
+      other_flags = true;
+    } else if (a == "--no-color" || a == "--color=never") {
+      color_opt = 0;
+    } else if (a == "--color=auto") {
+      color_opt = -1;
+    } else if (a == "--color" || a == "--color=always") {
+      color_opt = 1;
+      other_flags = true;
+    } else if (a == "--no-ext-diff") {
+      other_flags = true;
+    } else if (a == "-w" || a == "--ignore-all-space") {
+      xdiff_flags |= GIT_DIFF_IGNORE_WHITESPACE;
+      other_flags = true;
+    } else if (a == "-b" || a == "--ignore-space-change") {
+      xdiff_flags |= GIT_DIFF_IGNORE_WHITESPACE_CHANGE;
+      other_flags = true;
+    } else if (a == "--ignore-space-at-eol") {
+      xdiff_flags |= GIT_DIFF_IGNORE_WHITESPACE_EOL;
+      other_flags = true;
+    } else if (a == "--ignore-blank-lines") {
+      xdiff_flags |= GIT_DIFF_IGNORE_BLANK_LINES;
+      other_flags = true;
+    } else if (a == "--minimal") {
+      xdiff_flags |= GIT_DIFF_MINIMAL;
+      other_flags = true;
+    } else if (a == "--patience") {
+      xdiff_flags |= GIT_DIFF_PATIENCE;
+      other_flags = true;
+    } else if (StartsWith(a, "-U") && a.size() > 2) {
+      int n = 0;
+      if (!ParseNonNegInt(a.substr(2), n)) return false;
+      context_lines = static_cast<uint32_t>(n);
+      other_flags = true;
+    } else if (StartsWith(a, "--unified=") && a.size() > 10) {
+      int n = 0;
+      if (!ParseNonNegInt(a.substr(10), n)) return false;
+      context_lines = static_cast<uint32_t>(n);
+      other_flags = true;
     } else if (IsSafeDiffFlag(a)) {
-      if (a != "--no-color" && a != "--color=never" && a != "--color=auto") other_flags = true;
+      other_flags = true;
+      other_direct_flags = true;
+    } else if (!a.empty() && a[0] != '-') {
+      raw_pathspecs.push_back(a);
+      pathspec_after_dd.push_back(false);
     } else {
       return false;
     }
@@ -1792,16 +2327,42 @@ bool HandleDiff(const Options& opts, RepoCache& cache, Repo* repo, git_config* c
   if (cached && is_head) return false;
   if ((cached || is_head) && !head_target) return false;
 
-  IndexStats stats = repo->GetIndexStats(head_target, cfg, true, !cached, false);
+  bool has_pathspecs = !raw_pathspecs.empty();
+  std::vector<std::string> pathspecs;
+  if (has_pathspecs) {
+    if (!ResolveStatusPathspecs(raw_pathspecs, target_dir, workdir, pathspecs)) return false;
+    for (size_t i = 0; i != raw_pathspecs.size(); ++i) {
+      if (pathspec_after_dd[i]) continue;
+      git_object* rev_obj = nullptr;
+      if (git_revparse_single(&rev_obj, repo->repo(), raw_pathspecs[i].c_str()) == 0) {
+        git_object_free(rev_obj);
+        return false;  // Revision or ref, not a pathspec.
+      }
+      Stat st;
+      std::string full = pathspecs[i].empty() ? workdir : (workdir + "/" + pathspecs[i]);
+      if (!PathStat(full, st)) return false;  // Let Git handle missing/ambiguous args.
+    }
+  }
+
+  bool scan_subs = !cached && FileExists(workdir + "/.gitmodules");
+  bool sub_untracked = explicit_ignore_sub && ignore_sub == IgnoreSub::kNone;
+  bool skip_gitlinks = scan_subs && ignore_sub != IgnoreSub::kAll;
+  IndexStats stats =
+      repo->GetIndexStats(head_target, cfg, true, !cached, false, skip_gitlinks);
   std::vector<SubmoduleResult> subs;
-  if (!cached && FileExists(workdir + "/.gitmodules")) {
-    subs = ScanSubmodules(opts, cache, repo, workdir, true, true, false, false);
+  if (scan_subs) {
+    subs = ScanSubmodules(opts, cache, repo, workdir, true, true, false, false, false,
+                          sub_untracked);
   }
   hints_out = ComputeHints(cfg, workdir, subs);
   hints_ready = true;
 
   bool direct_list = !is_head && !other_flags && (name_only != name_status);
-  if (!HasPlainConfig(hints_out.settings, PlainDomain::kDiff, direct_list ? false : tty)) {
+  int out_modes = (name_only ? 1 : 0) + (name_status ? 1 : 0) + (stat_flag ? 1 : 0) +
+                  (numstat_flag ? 1 : 0) + (shortstat_flag ? 1 : 0) + (patch_flag ? 1 : 0);
+  bool want_color =
+      (color_opt == 1) || (color_opt == -1 && tty && !direct_list && !numstat_flag && !shortstat_flag);
+  if (!HasPlainConfig(hints_out.settings, PlainDomain::kDiff, direct_list ? false : want_color)) {
     return false;
   }
   if (stats.num_conflicted > 0) return false;
@@ -1816,6 +2377,7 @@ bool HandleDiff(const Options& opts, RepoCache& cache, Repo* repo, git_config* c
   }
 
   std::map<std::string, char> dirty;
+  std::unordered_map<std::string, DiffSubEntry> sub_dirty;
   bool any_dirty_sub = false;
   if (cached) {
     for (const auto& kv : tracked) {
@@ -1839,8 +2401,15 @@ bool HandleDiff(const Options& opts, RepoCache& cache, Repo* repo, git_config* c
         if (new_commits || dirty_content) {
           any_dirty_sub = true;
           if (!dirty.count(s.path)) dirty[s.path] = 'M';
+          sub_dirty[s.path] = {&s, new_commits, dirty_content};
         }
       }
+    }
+  }
+
+  if (has_pathspecs) {
+    for (auto it = dirty.begin(); it != dirty.end();) {
+      it = MatchesPathspecs(it->first, pathspecs) ? std::next(it) : dirty.erase(it);
     }
   }
 
@@ -1875,6 +2444,25 @@ bool HandleDiff(const Options& opts, RepoCache& cache, Repo* repo, git_config* c
       return true;
     }
   }
+
+  if (!is_head && !maybe_rename && !other_direct_flags && !name_only && !name_status &&
+      out_modes <= 1) {
+    DiffOutMode mode = DiffOutMode::kPatch;
+    if (stat_flag) mode = DiffOutMode::kStat;
+    else if (numstat_flag) mode = DiffOutMode::kNumstat;
+    else if (shortstat_flag) mode = DiffOutMode::kShortstat;
+    bool render_color =
+        (mode == DiffOutMode::kPatch || mode == DiffOutMode::kStat) &&
+        (color_opt == 1 || (color_opt == -1 && tty));
+    std::string payload;
+    if (TryRenderDirectDiff(repo, cfg, head_target, cached, mode, render_color, tty, context_lines,
+                            xdiff_flags, dirty, sub_dirty, payload)) {
+      ReplyDone(req_id, 0, payload, out);
+      return true;
+    }
+  }
+
+  if (has_pathspecs) return false;
 
   size_t max_paths = is_head ? kMaxDiffHeadPaths : kMaxDiffPaths;
   if (dirty.size() <= max_paths) {
@@ -1915,11 +2503,13 @@ bool HandleAdd(const Options& opts, RepoCache& cache, Repo* repo, git_config* cf
     return false;
   }
 
-  IndexStats stats = repo->GetIndexStats(head_target, cfg, true, true, include_untracked);
+  bool scan_subs = FileExists(workdir + "/.gitmodules");
+  IndexStats stats =
+      repo->GetIndexStats(head_target, cfg, true, true, include_untracked, scan_subs);
   if (stats.num_conflicted > 0) return false;
   std::vector<SubmoduleResult> subs;
-  if (FileExists(workdir + "/.gitmodules")) {
-    subs = ScanSubmodules(opts, cache, repo, workdir, true, false, false, false);
+  if (scan_subs) {
+    subs = ScanSubmodules(opts, cache, repo, workdir, true, false, false, false, false);
   }
 
   std::set<std::string> paths;
@@ -1969,7 +2559,7 @@ bool HandleSubmoduleStatus(const Options& opts, RepoCache& cache, Repo* repo,
     }
   }
   std::vector<SubmoduleResult> subs =
-      ScanSubmodules(opts, cache, repo, workdir, false, false, recursive, true);
+      ScanSubmodules(opts, cache, repo, workdir, false, false, recursive, true, false);
   std::vector<const SubmoduleResult*> ordered = SubmodulesInGitOrder(subs);
   std::string payload;
   for (const SubmoduleResult* s : ordered) {
@@ -2058,7 +2648,7 @@ bool HandleSubmoduleForeach(const Options& opts, RepoCache& cache, Repo* repo, g
     if (!cwd_rel.empty()) return false;
     if (!quiet && !english) return false;
     std::vector<SubmoduleResult> subs =
-        ScanSubmodules(opts, cache, repo, workdir, false, false, recursive, false);
+        ScanSubmodules(opts, cache, repo, workdir, false, false, recursive, false, false);
     std::vector<const SubmoduleResult*> ordered = SubmodulesInGitOrder(subs);
     std::string payload;
     for (const SubmoduleResult* s : ordered) {
@@ -2090,7 +2680,7 @@ bool HandleSubmoduleForeach(const Options& opts, RepoCache& cache, Repo* repo, g
   }
 
   std::vector<SubmoduleResult> subs =
-      ScanSubmodules(opts, cache, repo, workdir, false, false, recursive, false);
+      ScanSubmodules(opts, cache, repo, workdir, false, false, recursive, false, false);
   std::vector<const SubmoduleResult*> ordered = SubmodulesInGitOrder(subs);
   std::unordered_set<std::string> all_paths;
   for (const SubmoduleResult& s : subs) all_paths.insert(s.path);
@@ -2299,7 +2889,7 @@ bool HandleSubmoduleUpdate(const Options& opts, RepoCache& cache, Repo* repo, gi
   }
 
   std::vector<SubmoduleResult> subs =
-      ScanSubmodules(opts, cache, repo, workdir, false, false, recursive, false);
+      ScanSubmodules(opts, cache, repo, workdir, false, false, recursive, false, false);
   std::vector<std::string> changed;
   std::unordered_set<std::string> all_paths;
   for (const SubmoduleResult& s : subs) {
@@ -2660,8 +3250,8 @@ void ProcessGitCommand(const Options& opts, RepoCache& cache, const Request& req
                              cwd_rel, args, rest_start, subcmd == "s", tty, english, allow_nul,
                              req.id, out, hints, hints_ready);
     } else if (subcmd == "diff") {
-      handled = HandleDiff(opts, cache, repo, cfg, head_target, workdir, cwd_rel, prefix_args, args,
-                           rest_start, tty, req.id, out, hints, hints_ready);
+      handled = HandleDiff(opts, cache, repo, cfg, head_target, workdir, target_dir, cwd_rel,
+                           prefix_args, args, rest_start, tty, req.id, out, hints, hints_ready);
     } else if (subcmd == "add" && allow_writes) {
       handled = HandleAdd(opts, cache, repo, cfg, head_target, workdir, cwd_rel, prefix_args, args,
                           rest_start, req.id, out);

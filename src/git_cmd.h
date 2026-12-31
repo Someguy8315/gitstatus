@@ -58,7 +58,8 @@ void BumpRefreshEpoch();
 
 std::vector<SubmoduleResult> ScanSubmodules(const Options& opts, RepoCache& cache, Repo* root,
                                             StringView root_workdir, bool root_refreshed,
-                                            bool diff, bool recursive, bool describe);
+                                            bool diff, bool recursive, bool describe,
+                                            bool need_tags = true, bool want_untracked = true);
 
 ConfigMap ReadConfig(git_config* cfg, const char* regexp);
 ConfigMap ReadGitmodules(const std::string& dir);

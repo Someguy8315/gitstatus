@@ -269,22 +269,33 @@ std::string ContainingTag(git_repository* repo, const git_oid* target) {
   return {};
 }
 
-// A tag-based description depends on the commit and the complete tag set.
+// A description depends on the commit and the ref set that produced it (`refs/tags/*` for tag
+// strategies and ContainingTag, or all `refs/*` for GIT_DESCRIBE_ALL).
 // Skip caching when history can deepen or the snapshot would be large.
-std::string DescriptionKey(git_repository* repo, const git_oid* oid) {
+std::string DescriptionKey(git_repository* repo, const git_oid* oid, const char* glob) {
   if (git_repository_is_shallow(repo)) return {};
   git_reference_iterator* iter = nullptr;
-  if (git_reference_iterator_glob_new(&iter, repo, "refs/tags/*")) return {};
+  int rc = glob ? git_reference_iterator_glob_new(&iter, repo, glob)
+                : git_reference_iterator_new(&iter, repo);
+  if (rc) return {};
   ON_SCOPE_EXIT(=) { git_reference_iterator_free(iter); };
   std::string key(git_oid_tostr_s(oid));
   git_reference* ref = nullptr;
-  int rc;
   while (!(rc = git_reference_next(&ref, iter))) {
     ON_SCOPE_EXIT(=) { git_reference_free(ref); };
     const char* name = git_reference_name(ref);
     const git_oid* target = git_reference_target(ref);
-    if (!target) return {};
-    key.append(name + 10).push_back('\0');
+    git_reference* resolved = nullptr;
+    ON_SCOPE_EXIT(&) {
+      if (resolved) git_reference_free(resolved);
+    };
+    if (!target) {
+      if (glob) return {};
+      if (git_reference_resolve(&resolved, ref) != 0) continue;
+      target = git_reference_target(resolved);
+      if (!target) continue;
+    }
+    key.append(name).push_back('\0');
     key.append(reinterpret_cast<const char*>(target->id), GIT_OID_RAWSZ);
     if (key.size() > 4 * 1024 * 1024) return {};
   }
@@ -303,9 +314,22 @@ std::string DescribeSubmodule(Repo* sub, git_config* cfg, const git_oid* oid) {
     return std::string(buf.ptr, buf.size);
   };
   auto& cache = sub->description();
-  std::string key = DescriptionKey(repo, oid);
-  if (cache.result && cache.key == key) return render(cache.result.get());
+  std::string tag_key;
+  if (!cache.tag_key.empty()) {
+    tag_key = DescriptionKey(repo, oid, "refs/tags/*");
+    if (!tag_key.empty() && cache.tag_key == tag_key) {
+      if (cache.result) return render(cache.result.get());
+      if (!cache.text.empty()) return cache.text;
+    }
+  } else if (!cache.all_key.empty() && cache.result) {
+    std::string all_key = DescriptionKey(repo, oid, nullptr);
+    if (!all_key.empty() && cache.all_key == all_key) return render(cache.result.get());
+  }
+  cache.tag_key.clear();
+  cache.all_key.clear();
+  cache.text.clear();
   cache.result.reset();
+  if (tag_key.empty()) tag_key = DescriptionKey(repo, oid, "refs/tags/*");
   git_object* commit = nullptr;
   if (git_object_lookup(&commit, repo, oid, GIT_OBJECT_COMMIT)) return {};
   ON_SCOPE_EXIT(=) { git_object_free(commit); };
@@ -313,17 +337,31 @@ std::string DescribeSubmodule(Repo* sub, git_config* cfg, const git_oid* oid) {
   for (auto strategy : {GIT_DESCRIBE_DEFAULT, GIT_DESCRIBE_TAGS, GIT_DESCRIBE_ALL}) {
     if (strategy == GIT_DESCRIBE_ALL) {
       std::string contains = ContainingTag(repo, oid);
-      if (!contains.empty()) return contains;
+      if (!contains.empty()) {
+        if (!tag_key.empty()) {
+          cache.tag_key = std::move(tag_key);
+          cache.text = contains;
+        }
+        return contains;
+      }
     }
     git_describe_options opts = GIT_DESCRIBE_OPTIONS_INIT;
     opts.describe_strategy = strategy;
     opts.show_commit_oid_as_fallback = strategy == GIT_DESCRIBE_ALL;
     git_describe_result* result = nullptr;
     if (git_describe_commit(&result, commit, &opts)) continue;
-    if (strategy != GIT_DESCRIBE_ALL && !key.empty()) {
-      cache.key = std::move(key);
+    if (strategy != GIT_DESCRIBE_ALL && !tag_key.empty()) {
+      cache.tag_key = std::move(tag_key);
       cache.result.reset(result);
       return render(result);
+    }
+    if (strategy == GIT_DESCRIBE_ALL) {
+      std::string all_key = DescriptionKey(repo, oid, nullptr);
+      if (!all_key.empty()) {
+        cache.all_key = std::move(all_key);
+        cache.result.reset(result);
+        return render(result);
+      }
     }
     ON_SCOPE_EXIT(=) { git_describe_result_free(result); };
     return render(result);
@@ -331,7 +369,8 @@ std::string DescribeSubmodule(Repo* sub, git_config* cfg, const git_oid* oid) {
   return {};
 }
 
-SubmoduleResult ScanSubmodule(const SubmoduleTask& task, bool diff, bool describe) {
+SubmoduleResult ScanSubmodule(const SubmoduleTask& task, bool diff, bool describe, bool need_tags,
+                              bool want_untracked) {
   SubmoduleResult res;
   res.path = task.rel_path;
   res.expected_oid = git_oid_tostr_s(&task.expected_oid);
@@ -356,7 +395,7 @@ SubmoduleResult ScanSubmodule(const SubmoduleTask& task, bool diff, bool describ
 
     const git_oid* head_target = git_reference_target(head);
     std::future<std::string> tag;
-    if (!describe) tag = task.repo->GetTagName(head_target);
+    if (!describe && need_tags) tag = task.repo->GetTagName(head_target);
     ON_SCOPE_EXIT(&) {
       if (tag.valid()) {
         try {
@@ -375,15 +414,16 @@ SubmoduleResult ScanSubmodule(const SubmoduleTask& task, bool diff, bool describ
     }
 
     if (diff) {
-      IndexStats sub_stats = task.repo->GetIndexStats(head_target, cfg, false);
+      IndexStats sub_stats =
+          task.repo->GetIndexStats(head_target, cfg, false, true, want_untracked, true);
       res.staged = sub_stats.num_staged;
       res.unstaged = sub_stats.num_unstaged;
       res.conflicted = sub_stats.num_conflicted;
       res.untracked = sub_stats.num_untracked;
     }
 
-    if (!describe) res.tag = tag.get();
-    else if (head_target) res.tag = DescribeSubmodule(task.repo, cfg, head_target);
+    if (!describe && need_tags) res.tag = tag.get();
+    else if (describe && head_target) res.tag = DescribeSubmodule(task.repo, cfg, head_target);
   } catch (const Exception&) {
     if (!task.conflicted) res.state = '-';
   }
@@ -405,8 +445,9 @@ void PropagateChanges(std::vector<SubmoduleResult>& results) {
       child.nested = true;
       if (child.state == '-') break;
       SubmoduleResult& parent = results[it->second];
-      // The scan of the parent has already counted another commit.
-      if (child.state == '=' && (child.staged || child.unstaged || child.conflicted)) {
+      // Parent scanned with skip_gitlinks=true, so count both moved commits and dirty content.
+      if (child.state == '+' ||
+          (child.state == '=' && (child.staged || child.unstaged || child.conflicted))) {
         ++parent.unstaged;
       }
       if (child.untracked) ++parent.untracked;
@@ -420,7 +461,8 @@ void PropagateChanges(std::vector<SubmoduleResult>& results) {
 // Scans for changes include nested submodules even if not `recursive`.
 std::vector<SubmoduleResult> ScanSubmodules(const Options& opts, RepoCache& cache, Repo* root,
                                             StringView root_workdir, bool root_refreshed,
-                                            bool diff, bool recursive, bool describe) {
+                                            bool diff, bool recursive, bool describe,
+                                            bool need_tags, bool want_untracked) {
   std::vector<SubmoduleTask> tasks;
   ThreadPool* pool = opts.num_threads > 1 ? SubmoduleThreadPool(opts.num_threads) : nullptr;
   CollectSubmoduleTasks(cache, pool, root, std::string(root_workdir.ptr, root_workdir.len),
@@ -434,7 +476,7 @@ std::vector<SubmoduleResult> ScanSubmodules(const Options& opts, RepoCache& cach
 
   if (initialized <= 1 || !pool) {
     for (size_t i = 0; i != tasks.size(); ++i) {
-      results[i] = ScanSubmodule(tasks[i], diff, describe);
+      results[i] = ScanSubmodule(tasks[i], diff, describe, need_tags, want_untracked);
     }
   } else {
     // Use a separate outer pool so inner GlobalThreadPool() calls in GetIndexStats/GetTagName
@@ -446,11 +488,13 @@ std::vector<SubmoduleResult> ScanSubmodules(const Options& opts, RepoCache& cach
         serial_indices.push_back(i);
         continue;
       }
-      pool->Schedule([&, i]() { results[i] = ScanSubmodule(tasks[i], diff, describe); });
+      pool->Schedule([&, i]() {
+        results[i] = ScanSubmodule(tasks[i], diff, describe, need_tags, want_untracked);
+      });
     }
     pool->Wait();
     for (size_t i : serial_indices) {
-      results[i] = ScanSubmodule(tasks[i], diff, describe);
+      results[i] = ScanSubmodule(tasks[i], diff, describe, need_tags, want_untracked);
     }
   }
 

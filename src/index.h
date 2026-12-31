@@ -22,6 +22,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -39,6 +40,12 @@ namespace gitstatus {
 
 struct RepoCaps {
   RepoCaps(git_repository* repo, git_index* index);
+
+  bool operator==(const RepoCaps& other) const {
+    return trust_filemode == other.trust_filemode && has_symlinks == other.has_symlinks &&
+           case_sensitive == other.case_sensitive &&
+           precompose_unicode == other.precompose_unicode;
+  }
 
   bool trust_filemode;
   bool has_symlinks;
@@ -69,6 +76,20 @@ struct ScanOpts {
   // Not dirty candidates while their stat and index entry stay the same. Can be null.
   const VerifiedFiles* verified;
   bool use_fsmonitor = false;
+  // Skip initialized gitlink directories when the caller already scans submodules via RepoCache.
+  bool skip_gitlinks = false;
+};
+
+struct DirFingerprint {
+  uint64_t h1 = 0;
+  uint64_t h2 = 0;
+  size_t num_files = 0;
+  size_t num_subdirs = 0;
+
+  bool operator==(const DirFingerprint& other) const {
+    return h1 == other.h1 && h2 == other.h2 && num_files == other.num_files &&
+           num_subdirs == other.num_subdirs;
+  }
 };
 
 struct IndexDir {
@@ -77,6 +98,7 @@ struct IndexDir {
   StringView path;
   StringView basename;
   size_t depth = 0;
+  DirFingerprint fingerprint;
   Stat st = {};
   WithArena<std::vector<const git_index_entry*>> files;
   WithArena<std::vector<StringView>> subdirs;
@@ -107,7 +129,7 @@ struct IndexDir {
 
 class Index {
  public:
-  Index(git_repository* repo, git_index* index);
+  Index(git_repository* repo, git_index* index, std::unique_ptr<Index> prev = nullptr);
   ~Index();
 
   // Stat candidates are also appended to `stat_candidates`.
@@ -117,6 +139,7 @@ class Index {
  private:
   size_t InitDirs(git_index* index);
   void InitSplits(size_t total_weight);
+  void ReuseFrom(std::unique_ptr<Index> prev);
 #ifdef _WIN32
   // Sets `changed` on the directories that need listing.
   void MarkChangedDirs(const std::wstring& root);
