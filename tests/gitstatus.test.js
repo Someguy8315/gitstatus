@@ -766,3 +766,219 @@ test('pipe server lifecycle and concurrency', { timeout: 60000 }, async (t) => {
   const [idleCode] = await once(idleDaemon, 'exit');
   assert.equal(idleCode, 0);
 });
+
+test('::git and ::eol control commands', { timeout: 60000 }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'gitstatus-ctrl-'));
+  const env = { ...process.env, HOME: root, USERPROFILE: root, XDG_CONFIG_HOME: root,
+    GIT_CONFIG_NOSYSTEM: '1', GIT_ALLOW_PROTOCOL: 'file', LC_ALL: 'C',
+    GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.com',
+    GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.com' };
+  for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_CONFIG_GLOBAL']) delete env[key];
+  if (windows) {
+    Object.assign(env, { HOMEDRIVE: root.slice(0, 2), HOMEPATH: root.slice(2), APPDATA: root, LOCALAPPDATA: root });
+  }
+  const git = (dir, ...args) => execFileSync('git', ['-C', dir, ...args],
+    { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).replaceAll('\r\n', '\n');
+  const gitRaw = (dir, ...args) => execFileSync('git', ['-C', dir, ...args],
+    { env, stdio: ['ignore', 'pipe', 'pipe'] });
+
+  const pipeName = windows ? `gitstatusd-ctrl-${process.pid}-${randomBytes(4).toString('hex')}` : join(root, 'ctrl.sock');
+  const fullPipe = windows ? `\\\\.\\pipe\\${pipeName}` : pipeName;
+  const sendRaw = (payload) => new Promise((resolvePromise, reject) => {
+    const sock = createConnection(fullPipe);
+    const chunks = [];
+    sock.on('connect', () => sock.write(payload));
+    sock.on('data', chunk => {
+      chunks.push(chunk);
+      if (chunk.length > 0 && chunk[chunk.length - 1] === 0x1e) {
+        sock.end();
+        const buf = Buffer.concat(chunks);
+        resolvePromise(buf.subarray(0, buf.length - 1));
+      }
+    });
+    sock.on('error', reject);
+  });
+
+  const daemon = spawn(binary, ['--pipe', pipeName, '-t', '4', '-s', '-1', '-u', '-1', '-c', '-1', '-d', '-1'],
+    { env, stdio: ['ignore', 'ignore', 'ignore'] });
+  t.after(async () => {
+    if (daemon.exitCode === null) {
+      try { await sendRaw('bye\x1f::shutdown\x1e'); } catch {}
+      if (daemon.exitCode === null) daemon.kill();
+    }
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const deadline = Date.now() + 5000;
+  let pong;
+  while (Date.now() < deadline) {
+    try { pong = (await sendRaw('p\x1f::ping\x1e')).toString('utf8').split('\x1f'); break; }
+    catch { await new Promise(r => setTimeout(r, 15)); }
+  }
+  assert.ok(pong && pong[1] === '1');
+  assert.equal(pong[2], execFileSync(binary, ['--version'], { encoding: 'utf8' }).trim());
+
+  const queryGit = async (cwd, flags, ...args) => {
+    const raw = await sendRaw(['g', '::git', cwd, flags, ...args].join('\x1f') + '\x1e');
+    const first = raw.indexOf(0x1f);
+    const second = raw.indexOf(0x1f, first + 1);
+    if (second === -1) return { kind: raw.subarray(first + 1).toString('utf8') };
+    const kind = raw.subarray(first + 1, second).toString('utf8');
+    if (kind === 'D') {
+      const third = raw.indexOf(0x1f, second + 1);
+      return {
+        kind,
+        code: Number(raw.subarray(second + 1, third).toString('utf8')),
+        body: raw.subarray(third + 1),
+      };
+    }
+    return { kind, fields: raw.subarray(second + 1).toString('utf8').split('\x1f') };
+  };
+
+  const queryEol = async (cwd, flags, ...paths) => {
+    const parts = (await sendRaw(['e', '::eol', cwd, flags, ...paths].join('\x1f') + '\x1e')).toString('utf8').split('\x1f');
+    assert.equal(parts[0], 'e');
+    return { ok: parts[1] === '1', codes: parts.slice(2) };
+  };
+
+  // Set up a repo with nested submodules and a sibling sorting between parent and child.
+  for (const name of ['leaf', 'sub', 'repo']) {
+    mkdirSync(join(root, name));
+    git(join(root, name), 'init', '-q', '-b', 'main');
+    writeFileSync(join(root, name, 'f.txt'), `${name}\n`);
+    git(join(root, name), 'add', '.');
+    git(join(root, name), 'commit', '-qm', `init ${name}`);
+    git(join(root, name), 'tag', '-am', 'v1', 'v1');
+  }
+  const subDir = join(root, 'sub');
+  git(subDir, 'submodule', '--quiet', 'add', join(root, 'leaf'), 'inner');
+  git(subDir, 'commit', '-qm', 'add inner');
+  const repo = join(root, 'repo');
+  git(repo, 'submodule', '--quiet', 'add', subDir, 'a');
+  git(repo, 'submodule', '--quiet', 'add', join(root, 'leaf'), 'a-b');
+  git(repo, 'submodule', '--quiet', 'update', '--init', '--recursive');
+  git(repo, 'commit', '-qm', 'add subs');
+  git(repo, 'branch', 'side');
+  git(repo, 'tag', 'v2');
+  writeFileSync(join(repo, 'f.txt'), 'stashed\n');
+  git(repo, 'stash', 'push', '-m', 'saved');
+
+  // Direct read-only ::git commands match real git exactly.
+  for (const args of [
+    ['rev-parse', 'HEAD'],
+    ['rev-parse', '--short', 'HEAD'],
+    ['rev-parse', '--abbrev-ref', 'HEAD'],
+    ['rev-parse', '--show-toplevel'],
+    ['rev-parse', '--is-inside-work-tree'],
+    ['branch'],
+    ['branch', '--show-current'],
+    ['tag'],
+    ['stash', 'list'],
+    ['log', '--oneline', '-2'],
+    ['log', '--oneline', '--decorate', '-2'],
+    ['log', '-1', '--format=%h %s'],
+    ['status'],
+    ['status', '-s'],
+    ['status', '-sb'],
+    ['status', '--porcelain'],
+    ['status', '--porcelain=v2', '-b'],
+    ['submodule', 'status'],
+    ['submodule', 'status', '--recursive'],
+    ['submodule', 'foreach', '--quiet', '--recursive', 'git rev-parse HEAD'],
+    ['diff'],
+    ['diff', '--cached'],
+    ['diff', '--check'],
+    ['diff', '--exit-code'],
+    ['diff', '-U0', '-w'],
+  ]) {
+    const r = await queryGit(repo, 'ewpz', ...args);
+    assert.equal(r.kind, 'D', `expected D for git ${args.join(' ')}`);
+    assert.equal(r.code, 0);
+    assert.equal(r.body.toString('utf8'), git(repo, ...args), `mismatch for git ${args.join(' ')}`);
+  }
+
+  // --porcelain=v2 uses cwd-relative unquoted paths without -z, and repo-root NUL paths with -z.
+  mkdirSync(join(repo, 'sub dir'));
+  writeFileSync(join(repo, 'u n.txt'), 'untracked\n');
+  const v2Sub = await queryGit(join(repo, 'sub dir'), 'ewpz', 'status', '--porcelain=v2');
+  assert.equal(v2Sub.kind, 'D');
+  assert.equal(v2Sub.body.toString('utf8'), git(join(repo, 'sub dir'), 'status', '--porcelain=v2'));
+  const v2SubZ = await queryGit(join(repo, 'sub dir'), 'ewpz', 'status', '--porcelain=v2', '-z');
+  assert.equal(v2SubZ.kind, 'D');
+  assert.deepEqual(v2SubZ.body, gitRaw(join(repo, 'sub dir'), 'status', '--porcelain=v2', '-z'));
+  rmSync(join(repo, 'u n.txt'));
+  rmSync(join(repo, 'sub dir'), { recursive: true, force: true });
+
+  // -z requires the `z` flag; without it, fall back / rewrite clean submodules.
+  const zDirect = await queryGit(repo, 'ewpz', 'status', '--porcelain', '-z');
+  assert.equal(zDirect.kind, 'D');
+  assert.deepEqual(zDirect.body, gitRaw(repo, 'status', '--porcelain', '-z'));
+  const zNoFlag = await queryGit(repo, 'ewp', 'status', '--porcelain', '-z');
+  assert.equal(zNoFlag.kind, 'R');
+  assert.ok(zNoFlag.fields.includes('submodule.a.ignore=dirty'));
+
+  // Dirty file -> diff --name-only direct, diff --stat narrowed, add -u narrowed, foreach -j -> E.
+  writeFileSync(join(repo, 'f.txt'), 'changed\n');
+  const diffNames = await queryGit(repo, 'ewp', 'diff', '--name-status');
+  assert.equal(diffNames.kind, 'D');
+  assert.equal(diffNames.body.toString('utf8'), git(repo, 'diff', '--name-status'));
+  const diffStat = await queryGit(repo, 'ewp', 'diff', '--stat');
+  assert.equal(diffStat.kind, 'R');
+  assert.deepEqual(diffStat.fields, ['--literal-pathspecs', 'diff', '--stat', '--ignore-submodules=dirty', '--', 'f.txt']);
+  const addU = await queryGit(repo, 'ewp', 'add', '-u');
+  assert.equal(addU.kind, 'R');
+  assert.deepEqual(addU.fields, ['--literal-pathspecs', 'add', '-u', '--', 'f.txt']);
+  const fe = await queryGit(repo, 'ewp', 'submodule', 'foreach', '-j', '4', '--recursive', 'echo hi');
+  assert.equal(fe.kind, 'E');
+  assert.equal(fe.fields[0], '4');
+  assert.deepEqual(fe.fields.slice(3).map(e => e.split('\x1d')[1]), ['a', 'a/inner', 'a-b']);
+
+  // Non-plain config falls back / rewrites cleanly instead of answering directly.
+  git(repo, 'config', 'status.short', 'true');
+  assert.notEqual((await queryGit(repo, 'ewp', 'status')).kind, 'D');
+  git(repo, 'config', '--unset', 'status.short');
+
+  // Tag with same name as branch falls back on rev-parse --abbrev-ref HEAD.
+  git(repo, 'tag', 'main');
+  assert.equal((await queryGit(repo, 'ewp', 'rev-parse', '--abbrev-ref', 'HEAD')).kind, 'F');
+  git(repo, 'tag', '-d', 'main');
+
+  // ::eol tests: attributes, live config invalidation, macros, index fallback, split-index, non-repo.
+  const eolRepo = join(root, 'eol');
+  mkdirSync(eolRepo);
+  git(eolRepo, 'init', '-q', '-b', 'main');
+  git(eolRepo, 'config', 'core.autocrlf', 'true');
+  git(eolRepo, 'config', 'core.ignorecase', 'true');
+  writeFileSync(join(eolRepo, '.gitattributes'),
+    '[attr]unix text eol=lf\n*.sh unix\n*.raw -text\n*.UPPER text eol=lf\n*.ae text=auto eol=lf\n*.lc crlf=input\n');
+  let e = await queryEol(eolRepo, 'S', 'a.sh', 'a.raw', 'a.txt', 'a.upper', 'a.ae', 'a.lc');
+  assert.equal(e.ok, true);
+  assert.deepEqual(e.codes, ['l', 'n', 'C', 'l', 'L', 'l']);
+
+  // Live core.ignorecase flip flushes libgit2's configmap and attr caches.
+  git(eolRepo, 'config', 'core.ignorecase', 'false');
+  e = await queryEol(eolRepo, 'S', 'a.upper', 'a.UPPER');
+  assert.deepEqual(e.codes, ['C', 'l']);
+
+  // Staged .gitattributes deleted from disk is read from index; working-tree edits return '?'.
+  git(eolRepo, 'add', '.gitattributes');
+  writeFileSync(join(eolRepo, '.gitattributes'), '*.sh text eol=crlf\n');
+  e = await queryEol(eolRepo, 'S', 'a.sh');
+  assert.deepEqual(e.codes, ['?']);
+  rmSync(join(eolRepo, '.gitattributes'));
+  e = await queryEol(eolRepo, 'S', 'a.sh');
+  assert.deepEqual(e.codes, ['l']);
+  git(eolRepo, 'rm', '-q', '--cached', '.gitattributes');
+  e = await queryEol(eolRepo, 'S', 'a.sh');
+  assert.deepEqual(e.codes, ['C']);
+
+  // Split-index with missing on-disk .gitattributes returns '?' so the client delegates to Git.
+  writeFileSync(join(eolRepo, '.git', 'sharedindex.dummy'), '');
+  e = await queryEol(eolRepo, 'S', 'a.sh');
+  assert.deepEqual(e.codes, ['?']);
+  rmSync(join(eolRepo, '.git', 'sharedindex.dummy'));
+
+  // Non-repo returns ok=false.
+  const nonRepo = await queryEol(root, 'S', 'a.txt');
+  assert.equal(nonRepo.ok, false);
+});

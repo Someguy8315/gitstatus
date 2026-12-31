@@ -21,6 +21,7 @@
 #include <deque>
 #include <ostream>
 #include <string>
+#include <vector>
 
 #ifdef _WIN32
 #include <condition_variable>
@@ -44,6 +45,7 @@ struct Request {
   size_t log_count = 0;
   bool log_decorate = false;
   bool hints = false;
+  std::vector<std::string> extra;
 };
 
 Request ParseRequest(const std::string& s);

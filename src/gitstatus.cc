@@ -36,6 +36,7 @@
 #include <functional>
 #include <map>
 #include <future>
+#include <iostream>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -47,6 +48,7 @@
 #include "check.h"
 #include "dir.h"
 #include "git.h"
+#include "git_cmd.h"
 #include "logging.h"
 #include "options.h"
 #include "pipe_server.h"
@@ -82,21 +84,6 @@ bool DotGitExists(const std::string& sub_dir) {
   return lstat(marker.c_str(), &st) == 0;
 #endif
 }
-
-struct SubmoduleResult {
-  std::string path;
-  char state = '-';
-  std::string expected_oid;
-  std::string head_oid;
-  std::string branch;
-  std::string tag;
-  std::string action;
-  size_t staged = 0;
-  size_t unstaged = 0;
-  size_t conflicted = 0;
-  size_t untracked = 0;
-  bool nested = false;  // Set only by scans for changes.
-};
 
 struct SubmoduleTask {
   std::string rel_path;
@@ -195,6 +182,13 @@ void CollectSubmoduleTasks(RepoCache& cache, ThreadPool* pool, Repo* root,
   }
 }
 
+}  // namespace
+
+void BumpRefreshEpoch() {
+  static int refresh_epoch = 0;
+  git_libgit2_opts(GIT_OPT_SET_REFRESH_EPOCH, ++refresh_epoch);
+}
+
 // Git estimates abbreviation width from packed objects. Read just the 12-byte
 // PACK headers, once per request, without enumerating objects or commits.
 unsigned AbbrevWidth(git_repository* repo, git_config* cfg) {
@@ -237,6 +231,8 @@ unsigned AbbrevWidth(git_repository* repo, git_config* cfg) {
   for (; count; count >>= 2) ++width;
   return std::max(7u, width);
 }
+
+namespace {
 
 // libgit2 lacks --contains. Search first-parent chains breadth first for
 // tag~N names. Bound the work on repositories with unrelated tag histories.
@@ -419,6 +415,8 @@ void PropagateChanges(std::vector<SubmoduleResult>& results) {
   }
 }
 
+}  // namespace
+
 // Scans for changes include nested submodules even if not `recursive`.
 std::vector<SubmoduleResult> ScanSubmodules(const Options& opts, RepoCache& cache, Repo* root,
                                             StringView root_workdir, bool root_refreshed,
@@ -462,8 +460,6 @@ std::vector<SubmoduleResult> ScanSubmodules(const Options& opts, RepoCache& cach
   return results;
 }
 
-using ConfigMap = std::map<std::string, std::string>;
-
 ConfigMap ReadConfig(git_config* cfg, const char* regexp) {
   ConfigMap res;
   git_config_iterator* iter = nullptr;
@@ -494,15 +490,11 @@ bool SubmoduleName(const std::string& key, const char* suffix, std::string& name
   return true;
 }
 
-// Appends two fields that let clients run Git faster, or print its output themselves:
-//
-//   - The names of the submodules without changed files. For these, submodule.<name>.ignore=dirty
-//     saves Git a look without changing its output.
-//   - The "<key>=<value>" settings that affect the output of common commands or what
-//     `git submodule update` does.
-void AppendHints(git_config* cfg, const std::string& workdir,
-                 const std::vector<SubmoduleResult>& subs, ResponseWriter& resp) {
-  ConfigMap settings = ReadConfig(
+RepoHints ComputeHints(git_config* cfg, const std::string& workdir,
+                       const std::vector<SubmoduleResult>& subs) {
+  RepoHints res;
+  ConfigMap& settings = res.settings;
+  settings = ReadConfig(
       cfg,
       "^(status|color|column|log|advice)\\."
       "|^(alias\\.(s|su|sf)|branch\\.sort|tag\\.sort|format\\.pretty|i18n\\.logoutputencoding)$"
@@ -547,8 +539,6 @@ void AppendHints(git_config* cfg, const std::string& workdir,
     }
   }
 
-  resp.BeginField();
-  bool first = true;
   if (!settings.count("diff.ignoresubmodules")) {
     for (const SubmoduleResult& s : subs) {
       auto it = names.find(s.path);
@@ -558,14 +548,31 @@ void AppendHints(git_config* cfg, const std::string& workdir,
         return c >= ' ' && c < 127 && !std::strchr("=\"'\\", c);
       });
       if (!plain) continue;
-      if (!first) resp.AppendRaw('\n');
-      first = false;
-      resp.AppendSafe(it->second);
+      res.clean_submodules.push_back(it->second);
     }
   }
+  return res;
+}
+
+namespace {
+
+// Appends two fields that let clients run Git faster, or print its output themselves:
+//
+//   - The names of the submodules without changed files. For these, submodule.<name>.ignore=dirty
+//     saves Git a look without changing its output.
+//   - The "<key>=<value>" settings that affect the output of common commands or what
+//     `git submodule update` does.
+void AppendHints(git_config* cfg, const std::string& workdir,
+                 const std::vector<SubmoduleResult>& subs, ResponseWriter& resp) {
+  RepoHints hints = ComputeHints(cfg, workdir, subs);
   resp.BeginField();
-  first = true;
-  for (const auto& kv : settings) {
+  for (size_t i = 0; i != hints.clean_submodules.size(); ++i) {
+    if (i) resp.AppendRaw('\n');
+    resp.AppendSafe(hints.clean_submodules[i]);
+  }
+  resp.BeginField();
+  bool first = true;
+  for (const auto& kv : hints.settings) {
     if (!first) resp.AppendRaw('\n');
     first = false;
     resp.AppendSafe(kv.first);
@@ -632,6 +639,8 @@ void AppendStashes(git_repository* repo, ResponseWriter& resp) {
   }
 }
 
+}  // namespace
+
 std::string ShortOid(git_odb* odb, const git_oid& oid, size_t len) {
   char full[GIT_OID_HEXSZ + 1];
   git_oid_tostr(full, sizeof(full), &oid);
@@ -670,6 +679,8 @@ std::string CommitSubject(const char* message) {
   }
   return res;
 }
+
+namespace {
 
 void AppendLog(Repo* r, git_config* cfg, const git_oid* head_target, const std::string& head_branch,
                size_t max_count, bool decorate, ResponseWriter& resp) {
@@ -806,6 +817,20 @@ void ProcessRequest(const Options& opts, RepoCache& cache, Request req,
     resp.Dump("shutdown");
     return;
   }
+  if (req.dir == "::git" || req.dir == "::eol") {
+    std::string reply;
+    if (req.dir == "::git") {
+      ProcessGitCommand(opts, cache, req, reply);
+    } else {
+      ProcessEolQuery(cache, req, reply);
+    }
+    if (output) {
+      *output = std::move(reply);
+    } else {
+      std::cout.write(reply.data(), reply.size()) << std::flush;
+    }
+    return;
+  }
 
   ResponseWriter resp(req.id, output);
   // Finish background work and release Windows packfiles before the client can run Git again.
@@ -815,8 +840,7 @@ void ProcessRequest(const Options& opts, RepoCache& cache, Request req,
   };
 
   // Read config files and the HEAD tree for submodules once per request, not on every lookup.
-  static int refresh_epoch = 0;
-  git_libgit2_opts(GIT_OPT_SET_REFRESH_EPOCH, ++refresh_epoch);
+  BumpRefreshEpoch();
 
   Repo* repo = cache.Open(req.dir, req.from_dotgit);
   if (!repo) return;

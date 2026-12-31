@@ -76,6 +76,20 @@ Request ParseRequest(const std::string& s) {
 #endif
   if (sep == end) return res;
 
+  if (res.dir == "::git" || res.dir == "::eol") {
+    while (sep != end) {
+      begin = sep + 1;
+      sep = std::find(begin, end, kFieldSep);
+      res.extra.emplace_back(begin, sep);
+    }
+#ifdef _WIN32
+    if (!res.extra.empty()) {
+      std::replace(res.extra[0].begin(), res.extra[0].end(), '\\', '/');
+    }
+#endif
+    return res;
+  }
+
   begin = sep + 1;
   sep = std::find(begin, end, kFieldSep);
   VERIFY(begin + 1 == sep && (*begin == '0' || *begin == '1')) << "Malformed request: " << s;

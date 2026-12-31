@@ -102,6 +102,14 @@ class Repo {
   };
   Description& description() { return description_; }
 
+  struct EolCache {
+    int ignorecase = -1;
+    std::string attributesfile;
+    std::string root_attr_stamp;
+    std::string info_attr_stamp;
+  };
+  EolCache& eol_cache() { return eol_cache_; }
+
   // Head can be null, in which case has_staged will be false.
   IndexStats GetIndexStats(const git_oid* head, git_config* cfg, bool collect_paths = false);
 
@@ -169,6 +177,7 @@ class Repo {
   std::vector<Gitlink> gitlinks_;
   TagDb tag_db_;
   Description description_;
+  EolCache eol_cache_;
   // The most recent counts: ahead and behind of the upstream and the push remote.
   std::vector<CommitCount> commit_counts_;
   git_oid commit_msg_id_ = {};
