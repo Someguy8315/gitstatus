@@ -534,11 +534,8 @@ bool SubmoduleName(const std::string& key, const char* suffix, std::string& name
   return true;
 }
 
-RepoHints ComputeHints(git_config* cfg, const std::string& workdir,
-                       const std::vector<SubmoduleResult>& subs) {
-  RepoHints res;
-  ConfigMap& settings = res.settings;
-  settings = ReadConfig(
+ConfigMap ReadOutputSettings(git_config* cfg) {
+  ConfigMap settings = ReadConfig(
       cfg,
       "^(status|color|column|log|advice)\\."
       "|^(alias\\.(s|su|sf)|branch\\.sort|tag\\.sort|format\\.pretty|i18n\\.logoutputencoding)$"
@@ -551,7 +548,16 @@ RepoHints ComputeHints(git_config* cfg, const std::string& workdir,
                       (SubmoduleName(it->first, ".update", name) && it->second == "checkout");
     it = is_default ? settings.erase(it) : std::next(it);
   }
+  return settings;
+}
 
+RepoHints ComputeHints(git_config* cfg, const std::string& workdir,
+                       const std::vector<SubmoduleResult>& subs) {
+  RepoHints res;
+  ConfigMap& settings = res.settings;
+  settings = ReadOutputSettings(cfg);
+
+  std::string name;
   std::unordered_map<std::string, std::string> names;  // By path
   std::unordered_set<std::string> excluded;
   auto exclude_ignored = [&](const ConfigMap& config) {

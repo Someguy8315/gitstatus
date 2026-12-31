@@ -64,6 +64,8 @@ std::vector<SubmoduleResult> ScanSubmodules(const Options& opts, RepoCache& cach
 ConfigMap ReadConfig(git_config* cfg, const char* regexp);
 ConfigMap ReadGitmodules(const std::string& dir);
 bool SubmoduleName(const std::string& key, const char* suffix, std::string& name);
+// The settings that change the output of commands, without those in .gitmodules.
+ConfigMap ReadOutputSettings(git_config* cfg);
 RepoHints ComputeHints(git_config* cfg, const std::string& workdir,
                        const std::vector<SubmoduleResult>& subs);
 

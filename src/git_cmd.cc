@@ -67,6 +67,7 @@ constexpr size_t kMaxCmdLineBytes = 100000;
 
 const char* const kGreen = "\x1b[32m";
 const char* const kRed = "\x1b[31m";
+const char* const kCyan = "\x1b[36m";
 const char* const kYellow = "\x1b[33m";
 const char* const kBoldCyan = "\x1b[1;36m";
 const char* const kBoldGreen = "\x1b[1;32m";
@@ -780,7 +781,89 @@ struct PathStatus {
   char x = ' ';
   char y = ' ';
   std::string submodule_detail;
+  bool new_commits = false;
+  bool modified_content = false;
+  bool untracked_content = false;
+  std::string v2;  // Everything before the path in --porcelain=v2.
 };
+
+// The mode that Git gives a changed file in the working tree. See ce_mode_from_stat() in Git.
+uint32_t WorktreeMode(const Stat& st, uint32_t index_mode, const RepoCaps& caps) {
+  if (S_ISDIR(st.st_mode)) return GIT_FILEMODE_COMMIT;
+  if (!S_ISREG(st.st_mode)) return GIT_FILEMODE_LINK;
+  if (!caps.has_symlinks && index_mode == GIT_FILEMODE_LINK) return index_mode;
+  if (!caps.trust_filemode) {
+    return index_mode == GIT_FILEMODE_BLOB_EXECUTABLE ? index_mode : GIT_FILEMODE_BLOB;
+  }
+  return (st.st_mode & 0100) ? GIT_FILEMODE_BLOB_EXECUTABLE : GIT_FILEMODE_BLOB;
+}
+
+// Fills in the --porcelain=v2 fields of changed tracked files. Returns false on anything unusual.
+bool DescribeV2Entries(Repo* repo, const git_oid* head_target, const std::string& workdir,
+                       std::map<std::string, PathStatus>& tracked) {
+  if (tracked.empty()) return true;
+  git_index* index = repo->git_index_ptr();
+  if (!index) return false;
+  const RepoCaps caps(repo->repo(), index);
+
+  git_tree* tree = nullptr;
+  ON_SCOPE_EXIT(&) { git_tree_free(tree); };
+  if (head_target) {
+    git_commit* commit = nullptr;
+    if (git_commit_lookup(&commit, repo->repo(), head_target) != 0) return false;
+    ON_SCOPE_EXIT(=) { git_commit_free(commit); };
+    if (git_commit_tree(&tree, commit) != 0) return false;
+  }
+
+  for (auto& kv : tracked) {
+    const std::string& path = kv.first;
+    PathStatus& ps = kv.second;
+    uint32_t head_mode = 0, index_mode = 0, worktree_mode = 0;
+    git_oid head_oid = {}, index_oid = {};
+
+    const git_index_entry* entry = git_index_get_bypath(index, path.c_str(), 0);
+    if ((entry == nullptr) != (ps.x == 'D')) return false;
+    if (entry) {
+      if (entry->flags_extended & GIT_INDEX_ENTRY_INTENT_TO_ADD) return false;
+      index_mode = entry->mode;
+      index_oid = entry->id;
+    }
+
+    if (ps.x == ' ') {
+      head_mode = index_mode;
+      head_oid = index_oid;
+    } else if (ps.x != 'A') {
+      git_tree_entry* head_entry = nullptr;
+      if (!tree || git_tree_entry_bypath(&head_entry, tree, path.c_str()) != 0) return false;
+      ON_SCOPE_EXIT(=) { git_tree_entry_free(head_entry); };
+      head_mode = git_tree_entry_filemode(head_entry);
+      head_oid = *git_tree_entry_id(head_entry);
+    }
+
+    if (ps.y == ' ') {
+      worktree_mode = index_mode;
+    } else if (ps.y != 'D') {
+      Stat st;
+      if (!PathStat(workdir + "/" + path, st)) return false;
+      worktree_mode = WorktreeMode(st, index_mode, caps);
+    }
+
+    std::string sub = "N...";
+    if (head_mode == GIT_FILEMODE_COMMIT || index_mode == GIT_FILEMODE_COMMIT ||
+        worktree_mode == GIT_FILEMODE_COMMIT) {
+      sub = {'S', ps.new_commits ? 'C' : '.', ps.modified_content ? 'M' : '.',
+             ps.untracked_content ? 'U' : '.'};
+    }
+    char modes[32];
+    std::snprintf(modes, sizeof(modes), "%06o %06o %06o ", static_cast<unsigned>(head_mode),
+                  static_cast<unsigned>(index_mode), static_cast<unsigned>(worktree_mode));
+    ps.v2 = {'1', ' ', ps.x == ' ' ? '.' : ps.x, ps.y == ' ' ? '.' : ps.y, ' '};
+    ps.v2 += sub + ' ' + modes;
+    ps.v2.append(git_oid_tostr_s(&head_oid)).push_back(' ');
+    ps.v2.append(git_oid_tostr_s(&index_oid)).push_back(' ');
+  }
+  return true;
+}
 
 const char* StatusLabel(char code) {
   switch (code) {
@@ -1010,6 +1093,61 @@ bool HandleRevParse(Repo* repo, git_config* cfg, const git_oid* head_target,
   return true;
 }
 
+// Shortens the target of a symbolic branch like %(symref:short). Returns false when Git might print
+// a longer name because the short one is ambiguous.
+bool ShortBranchTarget(git_repository* repo, const char* target, std::string& name) {
+  static const char* const kPrefixes[] = {"refs/", "refs/tags/", "refs/heads/", "refs/remotes/"};
+  std::string full = target ? target : "";
+  if (StartsWith(full, "refs/heads/")) {
+    name = full.substr(std::strlen("refs/heads/"));
+  } else if (StartsWith(full, "refs/remotes/")) {
+    name = full.substr(std::strlen("refs/remotes/"));
+  } else {
+    return false;
+  }
+  std::vector<std::string> candidates = {"refs/remotes/" + name + "/HEAD"};
+  for (const char* prefix : kPrefixes) candidates.push_back(prefix + name);
+  for (const std::string& candidate : candidates) {
+    if (candidate == full) continue;
+    git_reference* ref = nullptr;
+    int rc = git_reference_lookup(&ref, repo, candidate.c_str());
+    git_reference_free(ref);
+    if (rc != GIT_ENOTFOUND) return false;
+  }
+  return true;
+}
+
+// Collects the branches checked out in the main and linked worktrees. Returns false when unsure.
+bool ReadWorktreeBranches(git_repository* repo, git_config* cfg, std::set<std::string>& branches) {
+  int flag = 0;
+  if (git_config_get_bool(&flag, cfg, "core.bare") == 0 && flag) return false;
+  if (git_config_get_bool(&flag, cfg, "extensions.worktreeconfig") == 0 && flag) return false;
+  git_strarray names = {nullptr, 0};
+  if (git_worktree_list(&names, repo) != 0) return false;
+  ON_SCOPE_EXIT(&) { git_strarray_dispose(&names); };
+
+  const std::string common = git_repository_commondir(repo);
+  std::vector<std::string> heads = {common + "HEAD"};
+  for (size_t i = 0; i != names.count; ++i) {
+    heads.push_back(common + "worktrees/" + names.strings[i] + "/HEAD");
+  }
+  for (const std::string& path : heads) {
+    std::string head = ReadSmallFile(path);
+    while (!head.empty() && std::isspace(static_cast<unsigned char>(head.back()))) head.pop_back();
+    git_oid oid;
+    if (git_oid_fromstr(&oid, head.c_str()) == 0) continue;  // Detached
+    static const char kPrefix[] = "ref: refs/heads/";
+    if (!StartsWith(head, kPrefix)) return false;
+    git_reference* ref = nullptr;
+    int rc = git_reference_lookup(&ref, repo, head.c_str() + std::strlen("ref: "));
+    ON_SCOPE_EXIT(=) { git_reference_free(ref); };
+    if (rc == GIT_ENOTFOUND) continue;  // Unborn
+    if (rc != 0 || git_reference_type(ref) != GIT_REFERENCE_DIRECT) return false;
+    branches.insert(head.substr(std::strlen(kPrefix)));
+  }
+  return true;
+}
+
 bool HandleBranch(Repo* repo, git_config* cfg, const git_oid* head_target,
                   const std::string& branch, const std::string& workdir,
                   const std::vector<std::string>& args, size_t start, bool tty,
@@ -1020,59 +1158,89 @@ bool HandleBranch(Repo* repo, git_config* cfg, const git_oid* head_target,
     ReplyDone(req_id, 0, payload, out);
     return true;
   }
-  if (count == 0 || (count == 1 && (args[start] == "--list" || args[start] == "-l"))) {
-    RepoHints hints = ComputeHints(cfg, workdir, {});
-    if (!HasPlainConfig(hints.settings, PlainDomain::kBranch, tty)) return false;
-    if (HasLinkedWorktrees(repo->repo())) return false;
-    if (!head_target) {
-      ReplyDone(req_id, 0, "", out);
-      return true;
+  bool all = false, remotes = false;
+  for (size_t i = start; i != args.size(); ++i) {
+    const std::string& a = args[i];
+    if (a == "-a" || a == "--all") {
+      all = true;
+    } else if (a == "-r" || a == "--remotes") {
+      remotes = true;
+    } else if (a != "-l" && a != "--list") {
+      return false;
     }
-    std::string detached_tag;
-    if (branch.empty()) {
-      if (!RepoState(repo->repo()).empty()) return false;
-      std::string exact_tag = repo->GetTagName(head_target).get();
-      if (!CheckedOutTag(repo->repo(), git_oid_tostr_s(head_target), exact_tag)) return false;
-      detached_tag = std::move(exact_tag);
+  }
+  if (all && remotes) return false;
+
+  if (!HasPlainConfig(ReadOutputSettings(cfg), PlainDomain::kBranch, tty)) return false;
+  std::set<std::string> worktree_branches;
+  if (!remotes && HasLinkedWorktrees(repo->repo()) &&
+      !ReadWorktreeBranches(repo->repo(), cfg, worktree_branches)) {
+    return false;
+  }
+  std::string payload;
+  if (!remotes && head_target && branch.empty()) {
+    if (!RepoState(repo->repo()).empty()) return false;
+    std::string tag = repo->GetTagName(head_target).get();
+    if (!CheckedOutTag(repo->repo(), git_oid_tostr_s(head_target), tag)) return false;
+    payload.append("* ");
+    if (tty) payload.append(kGreen);
+    payload.append("(HEAD detached at " + tag + ")");
+    if (tty) payload.append(kReset);
+    payload.push_back('\n');
+  }
+
+  struct Item {
+    bool remote;
+    std::string name;
+    std::string target;  // Short name of a symbolic ref's target.
+
+    bool operator<(const Item& other) const {
+      return remote != other.remote ? other.remote : name < other.name;
     }
-    git_branch_iterator* iter = nullptr;
-    if (git_branch_iterator_new(&iter, repo->repo(), GIT_BRANCH_LOCAL) != 0) return false;
-    ON_SCOPE_EXIT(=) { git_branch_iterator_free(iter); };
-    std::vector<std::string> names;
+  };
+  std::vector<Item> items;
+  git_branch_iterator* iter = nullptr;
+  git_branch_t types = all ? GIT_BRANCH_ALL : remotes ? GIT_BRANCH_REMOTE : GIT_BRANCH_LOCAL;
+  if (git_branch_iterator_new(&iter, repo->repo(), types) != 0) return false;
+  ON_SCOPE_EXIT(=) { git_branch_iterator_free(iter); };
+  while (true) {
     git_reference* ref = nullptr;
     git_branch_t type = GIT_BRANCH_LOCAL;
-    while (git_branch_next(&ref, &type, iter) == 0) {
-      const char* name = nullptr;
-      if (git_branch_name(&name, ref) == 0 && name) names.emplace_back(name);
-      git_reference_free(ref);
-    }
-    std::sort(names.begin(), names.end());
-    std::string payload;
-    if (!detached_tag.empty()) {
-      payload.append("* ");
-      if (tty) payload.append(kGreen);
-      payload.append("(HEAD detached at ");
-      payload.append(detached_tag);
-      payload.push_back(')');
-      if (tty) payload.append(kReset);
-      payload.push_back('\n');
-    }
-    for (const std::string& b : names) {
-      if (detached_tag.empty() && b == branch) {
-        payload.append("* ");
-        if (tty) payload.append(kGreen);
-        payload.append(b);
-        if (tty) payload.append(kReset);
-      } else {
-        payload.append("  ");
-        payload.append(b);
+    int rc = git_branch_next(&ref, &type, iter);
+    if (rc == GIT_ITEROVER) break;
+    if (rc != 0) return false;
+    ON_SCOPE_EXIT(=) { git_reference_free(ref); };
+    const char* name = nullptr;
+    if (git_branch_name(&name, ref) != 0 || !name) return false;
+    Item item = {type == GIT_BRANCH_REMOTE, name, ""};
+    if (git_reference_type(ref) == GIT_REFERENCE_SYMBOLIC) {
+      git_oid oid;
+      int found = git_reference_name_to_id(&oid, repo->repo(), git_reference_name(ref));
+      if (found == GIT_ENOTFOUND) continue;  // Git skips dangling symbolic refs.
+      if (found != 0) return false;
+      if (!ShortBranchTarget(repo->repo(), git_reference_symbolic_target(ref), item.target)) {
+        return false;
       }
-      payload.push_back('\n');
     }
-    ReplyDone(req_id, 0, payload, out);
-    return true;
+    items.push_back(std::move(item));
   }
-  return false;
+  std::sort(items.begin(), items.end());
+
+  for (const Item& item : items) {
+    bool current = !item.remote && item.name == branch;
+    bool elsewhere = !current && !item.remote && worktree_branches.count(item.name);
+    payload.append(current ? "* " : elsewhere ? "+ " : "  ");
+    if (tty && current) payload.append(kGreen);
+    if (tty && elsewhere) payload.append(kCyan);
+    if (tty && item.remote) payload.append(kRed);
+    if (all && item.remote) payload.append("remotes/");
+    payload.append(item.name);
+    if (tty) payload.append(kReset);
+    if (!item.target.empty()) payload.append(" -> " + item.target);
+    payload.push_back('\n');
+  }
+  ReplyDone(req_id, 0, payload, out);
+  return true;
 }
 
 bool HandleTag(Repo* repo, git_config* cfg, const std::string& workdir,
@@ -1082,8 +1250,7 @@ bool HandleTag(Repo* repo, git_config* cfg, const std::string& workdir,
   if (!(count == 0 || (count == 1 && (args[start] == "-l" || args[start] == "--list")))) {
     return false;
   }
-  RepoHints hints = ComputeHints(cfg, workdir, {});
-  if (!HasPlainConfig(hints.settings, PlainDomain::kTag, tty)) return false;
+  if (!HasPlainConfig(ReadOutputSettings(cfg), PlainDomain::kTag, tty)) return false;
   std::vector<std::string> names;
   git_strarray loose = {nullptr, 0};
   if (git_tag_list(&loose, repo->repo()) != 0) return false;
@@ -1107,8 +1274,7 @@ bool HandleStashList(Repo* repo, git_config* cfg, const std::string& workdir,
                      const std::vector<std::string>& args, size_t start, bool tty,
                      const std::string& req_id, std::string& out) {
   if (args.size() - start != 1 || args[start] != "list") return false;
-  RepoHints hints = ComputeHints(cfg, workdir, {});
-  if (!HasPlainConfig(hints.settings, PlainDomain::kStashList, tty)) return false;
+  if (!HasPlainConfig(ReadOutputSettings(cfg), PlainDomain::kStashList, tty)) return false;
   std::vector<std::string> entries;
   auto cb = [](size_t index, const char* message, const git_oid*, void* payload) -> int {
     auto* list = static_cast<std::vector<std::string>*>(payload);
@@ -1179,8 +1345,7 @@ bool HandleLog(Repo* repo, git_config* cfg, const git_oid* head_target, const st
   if (max_count <= 0 || max_count > 200) return false;
   if (!head_target) return false;
 
-  RepoHints hints = ComputeHints(cfg, workdir, {});
-  if (!HasPlainConfig(hints.settings, PlainDomain::kLog, tty)) return false;
+  if (!HasPlainConfig(ReadOutputSettings(cfg), PlainDomain::kLog, tty)) return false;
 
   bool decorate = format_hash_subject ? false : (decorate_opt == -1 ? tty : decorate_opt == 1);
   bool color = oneline && tty;
@@ -1503,10 +1668,13 @@ bool HandleStatus(const Options& opts, RepoCache& cache, Repo* repo, git_config*
         detail += "untracked content";
       }
       ps.submodule_detail = " (" + detail + ")";
+      ps.new_commits = new_commits;
+      ps.modified_content = mod_content;
+      ps.untracked_content = untr_content;
     }
   }
 
-  if (fmt == Format::kV2 && !tracked.empty()) return false;
+  if (fmt == Format::kV2 && !DescribeV2Entries(repo, head_target, workdir, tracked)) return false;
   if (fmt == Format::kLong && untracked_mode == Untracked::kNo && !tracked.empty()) return false;
 
   if (!nul) {
@@ -1584,6 +1752,12 @@ bool HandleStatus(const Options& opts, RepoCache& cache, Repo* repo, git_config*
     for (const auto& kv : tracked) {
       if (has_pathspecs && !MatchesPathspecs(kv.first, pathspecs)) continue;
       const PathStatus& ps = kv.second;
+      if (fmt == Format::kV2) {
+        payload.append(ps.v2);
+        payload.append(show(kv.first));
+        payload.push_back(term);
+        continue;
+      }
       if (color) {
         if (ps.x != ' ') {
           payload.append(kGreen);

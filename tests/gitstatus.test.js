@@ -863,8 +863,16 @@ test('::git and ::eol control commands', { timeout: 60000 }, async (t) => {
   writeFileSync(join(repo, 'f.txt'), 'stashed\n');
   git(repo, 'stash', 'push', '-m', 'saved');
 
+  git(repo, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+  git(repo, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+  git(repo, 'symbolic-ref', 'refs/remotes/gone/HEAD', 'refs/remotes/gone/main');
+  git(repo, 'symbolic-ref', 'refs/heads/alias', 'refs/heads/side');
+
   // Direct read-only ::git commands match real git exactly.
   for (const args of [
+    ['branch', '-a'],
+    ['branch', '--all', '--list'],
+    ['branch', '-r'],
     ['rev-parse', 'HEAD'],
     ['rev-parse', '--short', 'HEAD'],
     ['rev-parse', '--abbrev-ref', 'HEAD'],
@@ -908,6 +916,77 @@ test('::git and ::eol control commands', { timeout: 60000 }, async (t) => {
   assert.deepEqual(v2SubZ.body, gitRaw(join(repo, 'sub dir'), 'status', '--porcelain=v2', '-z'));
   rmSync(join(repo, 'u n.txt'));
   rmSync(join(repo, 'sub dir'), { recursive: true, force: true });
+
+  // Branch colors, and names that Git prints in a longer form because they are ambiguous.
+  for (const args of [[], ['-a'], ['-r']]) {
+    const r = await queryGit(repo, 'tewp', 'branch', ...args);
+    assert.equal(r.kind, 'D');
+    assert.equal(r.body.toString('utf8'), git(repo, '-c', 'color.branch=always', 'branch', ...args));
+  }
+  // Branches of other worktrees, also seen from a linked worktree.
+  const linked = join(root, 'linked');
+  git(repo, 'worktree', 'add', '-q', '-b', 'other-tree', linked);
+  git(repo, 'worktree', 'add', '-q', '--detach', join(root, 'linked-detached'));
+  for (const dir of [repo, linked]) {
+    for (const args of [[], ['-a'], ['-r']]) {
+      const r = await queryGit(dir, 'tewp', 'branch', ...args);
+      assert.equal(r.kind, 'D');
+      assert.equal(r.body.toString('utf8'), git(dir, '-c', 'color.branch=always', 'branch', ...args));
+    }
+  }
+  for (const dir of [linked, join(root, 'linked-detached')]) rmSync(dir, { recursive: true });
+  git(repo, 'worktree', 'prune');
+  git(repo, 'tag', 'origin/main');
+  assert.equal((await queryGit(repo, 'ewp', 'branch', '-a')).kind, 'F');
+  git(repo, 'tag', '-d', 'origin/main');
+
+  // --porcelain=v2 with changed files, submodules and an unborn branch.
+  const v2Repo = join(root, 'v2');
+  git(root, 'clone', '-q', '--recurse-submodules', repo, v2Repo);
+  const checkV2 = async (expected) => {
+    for (const args of [[], ['-b'], ['-z'], ['-uno']]) {
+      for (const dir of [v2Repo, join(v2Repo, 'dir')]) {
+        const r = await queryGit(dir, 'ewpz', 'status', '--porcelain=v2', ...args);
+        assert.equal(r.kind, 'D', `status --porcelain=v2 ${args.join(' ')}`);
+        assert.deepEqual(r.body.toString('utf8'), gitRaw(dir, 'status', '--porcelain=v2', ...args).toString('utf8'));
+      }
+    }
+    const lines = git(v2Repo, 'status', '--porcelain=v2').split('\n').filter(l => l.startsWith('1 '));
+    assert.deepEqual(lines.map(l => `${l.split(' ')[1]} ${l.split(' ')[2]}`), expected);
+  };
+  mkdirSync(join(v2Repo, 'dir'));
+  for (const name of ['both', 'del', 'gone', 'mode', 'staged']) writeFileSync(join(v2Repo, 'dir', name), `${name}\n`);
+  git(v2Repo, 'add', '.');
+  await checkV2(Array(5).fill('A. N...'));
+  git(v2Repo, 'commit', '-qm', 'files');
+  for (const name of ['both', 'staged']) writeFileSync(join(v2Repo, 'dir', name), 'changed\n');
+  git(v2Repo, 'add', '.');
+  git(v2Repo, 'update-index', '--chmod=+x', 'dir/mode');
+  if (!windows) execFileSync('chmod', ['+x', join(v2Repo, 'dir', 'mode')]);
+  writeFileSync(join(v2Repo, 'dir', 'both'), 'again\n');
+  writeFileSync(join(v2Repo, 'with space'), 'new\n');
+  git(v2Repo, 'rm', '-q', 'dir/del');
+  rmSync(join(v2Repo, 'dir', 'gone'));
+  writeFileSync(join(v2Repo, 'a', 'inner', 'f.txt'), 'changed\n');
+  writeFileSync(join(v2Repo, 'a-b', 'new'), 'new\n');
+  await checkV2(['.M S.M.', '.M S..U', 'MM N...', 'D. N...', '.D N...', 'M. N...', 'M. N...']);
+  git(join(v2Repo, 'a-b'), 'commit', '-q', '--allow-empty', '-m', 'moved');
+  await checkV2(['.M S.M.', '.M SC.U', 'MM N...', 'D. N...', '.D N...', 'M. N...', 'M. N...']);
+  git(v2Repo, 'add', 'a-b');
+  await checkV2(['.M S.M.', 'MM S..U', 'MM N...', 'D. N...', '.D N...', 'M. N...', 'M. N...']);
+  if (!windows) {
+    git(v2Repo, 'reset', '-q', '--hard');
+    rmSync(join(v2Repo, 'dir', 'both'));
+    symlinkSync('staged', join(v2Repo, 'dir', 'both'));
+    execFileSync('chmod', ['+x', join(v2Repo, 'dir', 'gone')]);
+    await checkV2(['.M S.M.', '.M SC.U', '.T N...', '.M N...']);
+  }
+  git(v2Repo, 'checkout', '-qf', '--orphan', 'unborn');
+  for (const args of [['branch'], ['branch', '-a']]) {
+    const r = await queryGit(v2Repo, 'ewp', ...args);
+    assert.equal(r.kind, 'D');
+    assert.equal(r.body.toString('utf8'), git(v2Repo, ...args));
+  }
 
   // -z requires the `z` flag; without it, fall back / rewrite clean submodules.
   const zDirect = await queryGit(repo, 'ewpz', 'status', '--porcelain', '-z');
@@ -1080,6 +1159,7 @@ test('::git and ::eol control commands', { timeout: 60000 }, async (t) => {
     git(fsmRepo, 'tag', 'v1.0');
     git(fsmRepo, 'checkout', '-q', 'v1.0');
     await checkDirect('branch');
+    await checkDirect('branch', '-a');
     git(fsmRepo, 'checkout', '-q', 'main');
   } finally {
     if (!windows) {
