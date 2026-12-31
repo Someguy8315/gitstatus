@@ -1402,7 +1402,8 @@ bool HandleStatus(const Options& opts, RepoCache& cache, Repo* repo, git_config*
     return false;
   }
 
-  IndexStats stats = repo->GetIndexStats(head_target, cfg, true);
+  IndexStats stats =
+      repo->GetIndexStats(head_target, cfg, true, true, untracked_mode != Untracked::kNo);
   std::vector<SubmoduleResult> subs;
   bool scan_subs = FileExists(workdir + "/.gitmodules");
   if (scan_subs) {
@@ -1791,9 +1792,9 @@ bool HandleDiff(const Options& opts, RepoCache& cache, Repo* repo, git_config* c
   if (cached && is_head) return false;
   if ((cached || is_head) && !head_target) return false;
 
-  IndexStats stats = repo->GetIndexStats(head_target, cfg, true);
+  IndexStats stats = repo->GetIndexStats(head_target, cfg, true, !cached, false);
   std::vector<SubmoduleResult> subs;
-  if (FileExists(workdir + "/.gitmodules")) {
+  if (!cached && FileExists(workdir + "/.gitmodules")) {
     subs = ScanSubmodules(opts, cache, repo, workdir, true, true, false, false);
   }
   hints_out = ComputeHints(cfg, workdir, subs);
@@ -1914,7 +1915,7 @@ bool HandleAdd(const Options& opts, RepoCache& cache, Repo* repo, git_config* cf
     return false;
   }
 
-  IndexStats stats = repo->GetIndexStats(head_target, cfg, true);
+  IndexStats stats = repo->GetIndexStats(head_target, cfg, true, true, include_untracked);
   if (stats.num_conflicted > 0) return false;
   std::vector<SubmoduleResult> subs;
   if (FileExists(workdir + "/.gitmodules")) {

@@ -214,8 +214,11 @@ const std::vector<Gitlink>& Repo::GetGitlinks(bool refresh) {
   return gitlinks_;
 }
 
-IndexStats Repo::GetIndexStats(const git_oid* head, git_config* cfg, bool collect_paths) {
+IndexStats Repo::GetIndexStats(const git_oid* head, git_config* cfg, bool collect_paths,
+                               bool want_unstaged, bool want_untracked) {
   ON_SCOPE_EXIT(this, orig_lim = lim_) { lim_ = orig_lim; };
+  if (!want_unstaged) lim_.max_num_unstaged = 0;
+  if (!want_untracked) lim_.max_num_untracked = 0;
   auto Off = [&](const char* name) {
     int val;
     if (git_config_get_bool(&val, cfg, name) || val) return false;
@@ -313,9 +316,12 @@ IndexStats Repo::GetIndexStats(const git_oid* head, git_config* cfg, bool collec
   if (index_size <= lim_.dirty_max_index_size &&
       (lim_.max_num_unstaged || lim_.max_num_untracked)) {
     if (!index_) index_ = std::make_unique<Index>(repo_, git_index_);
+    int use_fsmonitor = 0;
+    if (git_config_get_bool(&use_fsmonitor, cfg, "core.fsmonitor") != 0) use_fsmonitor = 0;
     dirty_candidates = index_->GetDirtyCandidates({.include_untracked = lim_.max_num_untracked > 0,
                                                    .untracked_cache = Load(untracked_cache_),
-                                                   .verified = &verified_},
+                                                   .verified = &verified_,
+                                                   .use_fsmonitor = use_fsmonitor != 0},
                                                   stat_candidates);
     if (dirty_candidates.empty()) {
       LOG(INFO) << "Clean repo: no dirty candidates";

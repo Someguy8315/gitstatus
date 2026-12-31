@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { existsSync, mkdtempSync, mkdirSync, statSync, writeFileSync, rmSync, symlinkSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, renameSync, statSync, writeFileSync, rmSync, symlinkSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { resolve, join } from 'node:path';
@@ -981,4 +981,63 @@ test('::git and ::eol control commands', { timeout: 60000 }, async (t) => {
   // Non-repo returns ok=false.
   const nonRepo = await queryEol(root, 'S', 'a.txt');
   assert.equal(nonRepo.ok, false);
+
+  // Scoped GetIndexStats (`diff --cached` / `diff` / `status -uno`) and POSIX fsmonitor--daemon cache.
+  const fsmRepo = join(root, 'fsm');
+  mkdirSync(join(fsmRepo, 'a', 'b'), { recursive: true });
+  git(fsmRepo, 'init', '-q', '-b', 'main');
+  writeFileSync(join(fsmRepo, 'root.txt'), 'root\n');
+  writeFileSync(join(fsmRepo, 'a', 'b', 'f1.txt'), 'one\n');
+  git(fsmRepo, 'add', '.');
+  git(fsmRepo, 'commit', '-qm', 'init');
+  if (!windows) {
+    git(fsmRepo, 'config', 'core.fsmonitor', 'true');
+    git(fsmRepo, 'fsmonitor--daemon', 'start');
+  }
+  try {
+    const checkDirect = async (...args) => {
+      const r = await queryGit(fsmRepo, 'ewp', ...args);
+      assert.equal(r.kind, 'D', `expected D for git ${args.join(' ')}`);
+      assert.equal(r.body.toString('utf8'), git(fsmRepo, ...args), `mismatch for git ${args.join(' ')}`);
+    };
+
+    // Start with `diff` (include_untracked=false), then `status` (include_untracked=true), then `diff --cached`.
+    await checkDirect('diff');
+    await checkDirect('status', '-s');
+    await checkDirect('diff', '--cached');
+
+    // Modify a tracked file and stage another: `diff --cached` skips worktree scan yet reports staged changes.
+    writeFileSync(join(fsmRepo, 'root.txt'), 'staged\n');
+    git(fsmRepo, 'add', 'root.txt');
+    writeFileSync(join(fsmRepo, 'a', 'b', 'f1.txt'), 'dirty\n');
+    await checkDirect('diff', '--cached', '--name-status');
+    await checkDirect('diff', '--name-status');
+    await checkDirect('status', '-uno', '-s');
+    await checkDirect('status', '-s');
+
+    // Untracked files in both tracked and new nested dirs; alternating diff and status preserves untracked cache.
+    writeFileSync(join(fsmRepo, 'a', 'u1.txt'), 'u1\n');
+    mkdirSync(join(fsmRepo, 'a', 'newdir'));
+    writeFileSync(join(fsmRepo, 'a', 'newdir', 'u2.txt'), 'u2\n');
+    await checkDirect('diff', '--name-status');
+    await checkDirect('status', '-s');
+    await checkDirect('diff', '--cached', '--name-status');
+
+    // Renaming a tracked directory marks its entire subtree and parent dir changed.
+    renameSync(join(fsmRepo, 'a', 'b'), join(fsmRepo, 'a', 'b_moved'));
+    await checkDirect('status', '-s');
+    await checkDirect('diff', '--name-status');
+
+    // Stopping fsmonitor--daemon falls back seamlessly to standard scanning.
+    if (!windows) {
+      git(fsmRepo, 'fsmonitor--daemon', 'stop');
+      rmSync(join(fsmRepo, 'a', 'u1.txt'));
+      await checkDirect('status', '-s');
+      await checkDirect('diff', '--name-status');
+    }
+  } finally {
+    if (!windows) {
+      try { git(fsmRepo, 'fsmonitor--daemon', 'stop'); } catch {}
+    }
+  }
 });

@@ -26,7 +26,9 @@ add_compile_definitions(GIT_ZERO_NSEC)
 add_subdirectory(deps/libgit2 EXCLUDE_FROM_ALL)
 
 file(GLOB sources CONFIGURE_DEPENDS src/*.cc)
-list(REMOVE_ITEM sources ${CMAKE_CURRENT_SOURCE_DIR}/src/check_dir_mtime.cc)
+list(REMOVE_ITEM sources
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/check_dir_mtime.cc
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/fsmonitor.cc)
 
 add_executable(gitstatusd ${sources})
 set_target_properties(gitstatusd PROPERTIES

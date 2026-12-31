@@ -169,6 +169,7 @@ std::vector<const char*> ScanDirs(git_index* index, const std::wstring& root,
   auto List = [&](IndexDir& dir) {
     dir.arena.Reuse();
     dir.candidates.clear();
+    dir.unmatched.clear();
     dir.modified.clear();
 
     auto AddCandidate = [&](const char* kind, const char* path) {
@@ -216,7 +217,7 @@ std::vector<const char*> ScanDirs(git_index* index, const std::wstring& root,
         }
       }
 
-      if (matched || !opts.include_untracked) continue;
+      if (matched) continue;
 
       for (; subdir != subdir_end; ++subdir) {
         int cmp = str.Cmp(*subdir, entry);
@@ -231,8 +232,11 @@ std::vector<const char*> ScanDirs(git_index* index, const std::wstring& root,
       if (!matched) {
         StringView basename(entry);
         if (entry[-1] == DT_DIR) entry[basename.len++] = '/';
-        if (!str.Eq(basename, StringView(".git/")))
-          AddCandidate("new", dir.arena.StrCat(dir.path, basename));
+        if (!str.Eq(basename, StringView(".git/"))) {
+          const char* path = dir.arena.StrCat(dir.path, basename);
+          LOG(DEBUG) << "Dirty candidate (new): " << Print(path);
+          dir.unmatched.push_back(path);
+        }
       }
     }
 
@@ -244,6 +248,9 @@ std::vector<const char*> ScanDirs(git_index* index, const std::wstring& root,
     IndexDir& dir = **it;
     if (dir.changed || !dir.listed) List(dir);
     dirty_candidates.insert(dirty_candidates.end(), dir.candidates.begin(), dir.candidates.end());
+    if (opts.include_untracked) {
+      dirty_candidates.insert(dirty_candidates.end(), dir.unmatched.begin(), dir.unmatched.end());
+    }
     for (const StatCandidate& m : dir.modified) {
       if (IsStatCandidate(root, m.entry, m.st, opts, stat_candidates)) {
         LOG(DEBUG) << "Dirty candidate (modified): " << Print(m.entry->path);
@@ -454,6 +461,176 @@ std::vector<const char*> ScanDirs(git_index* index, int root_fd, IndexDir* const
   return dirty_candidates;
 }
 
+bool NeedsFsmScan(const IndexDir& dir, bool include_untracked) {
+  return !dir.fsm_cached || dir.fsm_changed || (include_untracked && !dir.fsm_untracked_valid);
+}
+
+void ScanDirFsm(int dir_fd, IndexDir& dir, const RepoCaps& caps, bool include_untracked,
+                Arena& scratch, std::vector<char*>& entries) {
+  const Str<> str(caps.case_sensitive);
+  auto Basename = [&](const git_index_entry* e) { return e->path + dir.path.len; };
+
+  dir.fsm_candidates.clear();
+  dir.fsm_modified.clear();
+  // Invalidate mtime untracked cache so any later fallback to non-fsmonitor mode re-lists.
+  dir.st = {};
+
+  auto Deleted = [&](const git_index_entry* file) {
+    if (CheckWorktree(file)) dir.fsm_candidates.push_back(file->path);
+  };
+
+  if (dir_fd < 0) {
+    dir.unmatched.clear();
+    dir.arena.Reuse();
+    for (const auto* file : dir.files) Deleted(file);
+    dir.fsm_cached = true;
+    dir.fsm_changed = false;
+    dir.fsm_untracked_valid = include_untracked;
+    return;
+  }
+
+  auto StatFile = [&](const git_index_entry* file, const char* name) {
+    if (!CheckWorktree(file)) return;
+    struct stat st;
+    if (fstatat(dir_fd, name, &st, AT_SYMLINK_NOFOLLOW)) {
+      dir.fsm_candidates.push_back(file->path);
+    } else if (IsModified(file, st, caps)) {
+      dir.fsm_modified.push_back({file, st});
+    }
+  };
+
+  if (!include_untracked) {
+    for (const auto* file : dir.files) StatFile(file, Basename(file));
+    dir.fsm_cached = true;
+    dir.fsm_changed = false;
+    dir.fsm_untracked_valid = false;
+    return;
+  }
+
+  entries.clear();
+  scratch.Reuse();
+  if (!ListDir(dir_fd, scratch, entries, caps.precompose_unicode, caps.case_sensitive)) {
+    dir.unmatched.clear();
+    dir.arena.Reuse();
+    for (const auto* file : dir.files) Deleted(file);
+    dir.fsm_cached = true;
+    dir.fsm_changed = false;
+    dir.fsm_untracked_valid = true;
+    return;
+  }
+
+  dir.unmatched.clear();
+  dir.arena.Reuse();
+
+  const git_index_entry* const* file = dir.files.data();
+  const git_index_entry* const* file_end = file + dir.files.size();
+  const StringView* subdir = dir.subdirs.data();
+  const StringView* subdir_end = subdir + dir.subdirs.size();
+
+  for (char* entry : entries) {
+    bool matched = false;
+    for (; file != file_end; ++file) {
+      int cmp = str.Cmp(Basename(*file), entry);
+      if (cmp < 0) {
+        Deleted(*file);
+      } else if (cmp == 0) {
+        StatFile(*file, entry);
+        matched = true;
+        ++file;
+        break;
+      } else {
+        break;
+      }
+    }
+    if (matched) continue;
+    for (; subdir != subdir_end; ++subdir) {
+      int cmp = str.Cmp(*subdir, entry);
+      if (cmp > 0) break;
+      if (cmp == 0) {
+        matched = true;
+        ++subdir;
+        break;
+      }
+    }
+    if (!matched) {
+      StringView basename(entry);
+      if (entry[-1] == DT_DIR) entry[basename.len++] = '/';
+      if (str.Eq(basename, StringView(".git/"))) continue;
+      dir.unmatched.push_back(dir.arena.StrCat(dir.path, basename));
+    }
+  }
+  for (; file != file_end; ++file) Deleted(*file);
+
+  dir.fsm_cached = true;
+  dir.fsm_changed = false;
+  dir.fsm_untracked_valid = true;
+}
+
+void EmitCachedFsm(int root_fd, const IndexDir& dir, const ScanOpts& opts,
+                   std::vector<const char*>& out, std::vector<StatCandidate>& stat_candidates) {
+  out.insert(out.end(), dir.fsm_candidates.begin(), dir.fsm_candidates.end());
+  if (opts.include_untracked) {
+    out.insert(out.end(), dir.unmatched.begin(), dir.unmatched.end());
+  }
+  for (const StatCandidate& m : dir.fsm_modified) {
+    if (IsStatCandidate(root_fd, m.entry, m.st, opts, stat_candidates)) {
+      out.push_back(m.entry->path);
+    }
+  }
+}
+
+std::vector<const char*> ScanDirsFsm(int root_fd, IndexDir* const* begin, IndexDir* const* end,
+                                     const RepoCaps& caps, const ScanOpts& opts,
+                                     std::vector<StatCandidate>& stat_candidates) {
+  Arena arena;
+  std::vector<const char*> dirty_candidates;
+  std::vector<char*> entries;
+  entries.reserve(128);
+
+  constexpr ssize_t kDirStackSize = 5;
+  int dir_fd[kDirStackSize];
+  std::fill(std::begin(dir_fd), std::end(dir_fd), -1);
+  auto Close = [](int& fd) {
+    if (fd >= 0) {
+      CHECK(!close(fd)) << Errno();
+      fd = -1;
+    }
+  };
+  auto CloseAll = [&] { std::for_each(std::begin(dir_fd), std::end(dir_fd), Close); };
+  ON_SCOPE_EXIT(&) { CloseAll(); };
+
+  IndexDir* const* prev_opened = nullptr;
+  for (IndexDir* const* it = begin; it != end; ++it) {
+    IndexDir& dir = **it;
+    if (NeedsFsmScan(dir, opts.include_untracked)) {
+      ssize_t d = 0;
+      if (prev_opened && prev_opened + 1 == it &&
+          (d = (*prev_opened)->depth + 1 - dir.depth) < kDirStackSize && dir_fd[d] >= 0) {
+        CHECK(d >= 0);
+        int fd = OpenDir(dir_fd[d], arena.StrDup(dir.basename.ptr, dir.basename.len));
+        for (ssize_t i = 0; i != d; ++i) Close(dir_fd[i]);
+        std::rotate(dir_fd, dir_fd + (d ? d : kDirStackSize) - 1, dir_fd + kDirStackSize);
+        Close(*dir_fd);
+        *dir_fd = fd;
+      } else {
+        CloseAll();
+        if (dir.path.len) {
+          CHECK(dir.path.ptr[0] != '/');
+          CHECK(dir.path.ptr[dir.path.len - 1] == '/');
+          *dir_fd = OpenDir(root_fd, arena.StrDup(dir.path.ptr, dir.path.len - 1));
+        } else {
+          VERIFY((*dir_fd = dup(root_fd)) >= 0) << Errno();
+        }
+      }
+      prev_opened = it;
+      ScanDirFsm(*dir_fd, dir, caps, opts.include_untracked, arena, entries);
+    }
+    EmitCachedFsm(root_fd, dir, opts, dirty_candidates, stat_candidates);
+  }
+
+  return dirty_candidates;
+}
+
 #endif  // _WIN32
 
 }  // namespace
@@ -483,6 +660,10 @@ Index::Index(git_repository* repo, git_index* index)
       git_index_(index),
       root_dir_(git_repository_workdir(repo)),
       caps_(repo, index) {
+#ifndef _WIN32
+  const char* gitdir = git_repository_path(repo);
+  if (gitdir && *gitdir) fsm_ipc_path_ = std::string(gitdir) + "fsmonitor--daemon.ipc";
+#endif
   size_t total_weight = InitDirs(index);
   InitSplits(total_weight);
 }
@@ -577,9 +758,8 @@ void Index::InitSplits(size_t total_weight) {
 
 #ifdef _WIN32
 
-void Index::MarkChangedDirs(const std::wstring& root, const ScanOpts& opts) {
-  bool all = opts.include_untracked != include_untracked_;
-  include_untracked_ = opts.include_untracked;
+void Index::MarkChangedDirs(const std::wstring& root) {
+  bool all = false;
 
   auto Mark = [&](uint64_t id) {
     auto range = dirs_by_id_.equal_range(id);
@@ -602,13 +782,116 @@ void Index::MarkChangedDirs(const std::wstring& root, const ScanOpts& opts) {
   }
 }
 
+#else  // _WIN32
+
+std::string Index::NormalizePathKey(StringView path) const {
+  std::string key(path.ptr, path.len);
+  if (!caps_.case_sensitive) {
+    for (char& c : key) {
+      if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+  }
+  return key;
+}
+
+void Index::InitDirsByPath() {
+  if (!dirs_by_path_.empty()) return;
+  dirs_by_path_.reserve(dirs_.size());
+  for (size_t i = 0; i != dirs_.size(); ++i) {
+    dirs_by_path_.emplace(NormalizePathKey(dirs_[i]->path), i);
+  }
+}
+
+void Index::MarkChangedPath(StringView path) {
+  size_t len = path.len;
+  while (len > 0 && path.ptr[len - 1] == '/') --len;
+  if (len == 0) {
+    for (IndexDir* dir : dirs_) {
+      dir->fsm_changed = true;
+      dir->fsm_untracked_valid = false;
+    }
+    return;
+  }
+
+  std::string key = NormalizePathKey(StringView(path.ptr, len));
+
+  // If `path` is itself a tracked directory (e.g. renamed or deleted), mark it and its whole
+  // subtree, which occupies a contiguous pre-order DFS slice in `dirs_`.
+  key.push_back('/');
+  auto dit = dirs_by_path_.find(key);
+  if (dit != dirs_by_path_.end()) {
+    size_t idx = dit->second;
+    size_t base_depth = dirs_[idx]->depth;
+    dirs_[idx]->fsm_changed = true;
+    dirs_[idx]->fsm_untracked_valid = false;
+    for (size_t j = idx + 1; j < dirs_.size() && dirs_[j]->depth > base_depth; ++j) {
+      dirs_[j]->fsm_changed = true;
+      dirs_[j]->fsm_untracked_valid = false;
+    }
+  }
+  key.pop_back();
+
+  // Walk up ancestor directories until we hit the nearest tracked directory (always exists at "").
+  while (true) {
+    size_t slash = key.rfind('/');
+    if (slash == std::string::npos) {
+      auto rit = dirs_by_path_.find("");
+      if (rit != dirs_by_path_.end()) {
+        dirs_[rit->second]->fsm_changed = true;
+        dirs_[rit->second]->fsm_untracked_valid = false;
+      }
+      return;
+    }
+    key.resize(slash + 1);
+    auto pit = dirs_by_path_.find(key);
+    if (pit != dirs_by_path_.end()) {
+      dirs_[pit->second]->fsm_changed = true;
+      dirs_[pit->second]->fsm_untracked_valid = false;
+      return;
+    }
+    key.pop_back();
+  }
+}
+
+void Index::InvalidateFsm() {
+  fsmonitor_.Reset();
+  if (!fsm_active_) return;
+  fsm_active_ = false;
+  for (IndexDir* dir : dirs_) {
+    dir->fsm_cached = false;
+    dir->fsm_changed = true;
+    dir->fsm_untracked_valid = false;
+    dir->fsm_candidates.clear();
+    dir->fsm_modified.clear();
+  }
+}
+
+bool Index::MarkChangedDirsFsm() {
+  if (fsm_ipc_path_.empty()) return false;
+  InitDirsByPath();
+  bool trivial = true;
+  if (!fsmonitor_.ReadChanges(fsm_ipc_path_, trivial,
+                              [&](StringView path) { MarkChangedPath(path); })) {
+    InvalidateFsm();
+    return false;
+  }
+  if (trivial || !fsm_active_) {
+    for (IndexDir* dir : dirs_) {
+      dir->fsm_changed = true;
+      dir->fsm_untracked_valid = false;
+    }
+  }
+  fsm_active_ = true;
+  return true;
+}
+
 #endif  // _WIN32
 
 std::vector<const char*> Index::GetDirtyCandidates(const ScanOpts& opts,
                                                    std::vector<StatCandidate>& stat_candidates) {
 #ifdef _WIN32
   const std::wstring root = WidePath(root_dir_);
-  MarkChangedDirs(root, opts);
+  MarkChangedDirs(root);
   struct OldDirId {
     IndexDir* dir;
     bool listed;
@@ -624,6 +907,20 @@ std::vector<const char*> Index::GetDirtyCandidates(const ScanOpts& opts,
   int root = open(root_dir_, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   VERIFY(root >= 0);
   ON_SCOPE_EXIT(&) { CHECK(!close(root)) << Errno(); };
+
+  bool use_fsm = false;
+  size_t relist = 0;
+  if (opts.use_fsmonitor) {
+    use_fsm = MarkChangedDirsFsm();
+    if (use_fsm) {
+      for (IndexDir* dir : dirs_) {
+        if (NeedsFsmScan(*dir, opts.include_untracked)) ++relist;
+      }
+      LOG(INFO) << "fsmonitor: scanning " << relist << " of " << dirs_.size() << " directories";
+    }
+  } else if (fsm_active_) {
+    InvalidateFsm();
+  }
 #endif
 
   CHECK(!splits_.empty());
@@ -636,6 +933,33 @@ std::vector<const char*> Index::GetDirtyCandidates(const ScanOpts& opts,
     try {
       res = ScanDirs(git_index_, root, dirs_.data(), dirs_.data() + dirs_.size(), caps_, opts,
                      stat_candidates);
+    } catch (const Exception&) {
+      error = true;
+    }
+  } else
+#else
+  if (use_fsm && relist == 0) {
+    for (IndexDir* dir : dirs_) {
+      EmitCachedFsm(root, *dir, opts, res, stat_candidates);
+    }
+  } else if (use_fsm && relist <= 64) {
+    try {
+      Arena scratch;
+      std::vector<char*> entries;
+      entries.reserve(128);
+      for (IndexDir* dir : dirs_) {
+        if (NeedsFsmScan(*dir, opts.include_untracked)) {
+          if (dir->path.len == 0) {
+            ScanDirFsm(root, *dir, caps_, opts.include_untracked, scratch, entries);
+          } else {
+            scratch.Reuse();
+            int fd = OpenDir(root, scratch.StrDup(dir->path.ptr, dir->path.len - 1));
+            ScanDirFsm(fd, *dir, caps_, opts.include_untracked, scratch, entries);
+            if (fd >= 0) CHECK(!close(fd)) << Errno();
+          }
+        }
+        EmitCachedFsm(root, *dir, opts, res, stat_candidates);
+      }
     } catch (const Exception&) {
       error = true;
     }
@@ -658,8 +982,15 @@ std::vector<const char*> Index::GetDirtyCandidates(const ScanOpts& opts,
         };
         try {
           std::vector<StatCandidate> stats;
+#ifdef _WIN32
           std::vector<const char*> candidates = ScanDirs(
               git_index_, root, dirs_.data() + from, dirs_.data() + to, caps_, opts, stats);
+#else
+          std::vector<const char*> candidates =
+              use_fsm ? ScanDirsFsm(root, dirs_.data() + from, dirs_.data() + to, caps_, opts, stats)
+                      : ScanDirs(git_index_, root, dirs_.data() + from, dirs_.data() + to, caps_,
+                                 opts, stats);
+#endif
           if (!candidates.empty()) {
             std::unique_lock<std::mutex> lock(mutex);
             res.insert(res.end(), candidates.begin(), candidates.end());
@@ -683,6 +1014,8 @@ std::vector<const char*> Index::GetDirtyCandidates(const ScanOpts& opts,
   if (error) {
     for (IndexDir* dir : dirs_) dir->changed = true;
   }
+#else
+  if (error && use_fsm) InvalidateFsm();
 #endif
   VERIFY(!error);
 #ifdef _WIN32

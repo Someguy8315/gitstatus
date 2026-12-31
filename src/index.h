@@ -29,6 +29,7 @@
 #include "arena.h"
 #include "change_journal.h"
 #include "dir.h"
+#include "fsmonitor.h"
 #include "options.h"
 #include "stat.h"
 #include "string_view.h"
@@ -67,6 +68,7 @@ struct ScanOpts {
   Tribool untracked_cache;
   // Not dirty candidates while their stat and index entry stay the same. Can be null.
   const VerifiedFiles* verified;
+  bool use_fsmonitor = false;
 };
 
 struct IndexDir {
@@ -87,10 +89,19 @@ struct IndexDir {
   DirId id;
   bool listed = false;
   bool changed = true;
-  // Dirty candidates other than the modified files: new, deleted and unreadable.
+  // Dirty candidates other than modified and untracked files: deleted and unreadable.
   std::vector<const char*> candidates;
   // Index entries whose stat differs, with that stat.
   std::vector<StatCandidate> modified;
+#else
+  // Cached scan state reused while Git's fsmonitor--daemon reports no changes in this directory.
+  bool fsm_cached = false;
+  bool fsm_changed = true;
+  bool fsm_untracked_valid = false;
+  // Deleted or unreadable tracked files from the last scan.
+  std::vector<const char*> fsm_candidates;
+  // Index entries whose stat differed from the index on the last scan.
+  std::vector<StatCandidate> fsm_modified;
 #endif
 };
 
@@ -108,7 +119,13 @@ class Index {
   void InitSplits(size_t total_weight);
 #ifdef _WIN32
   // Sets `changed` on the directories that need listing.
-  void MarkChangedDirs(const std::wstring& root, const ScanOpts& opts);
+  void MarkChangedDirs(const std::wstring& root);
+#else
+  std::string NormalizePathKey(StringView path) const;
+  void InitDirsByPath();
+  void MarkChangedPath(StringView path);
+  bool MarkChangedDirsFsm();
+  void InvalidateFsm();
 #endif
 
   Arena arena_;
@@ -121,7 +138,11 @@ class Index {
   ChangeJournal journal_;
   // Listed directories by file ID.
   std::unordered_multimap<uint64_t, IndexDir*> dirs_by_id_;
-  bool include_untracked_ = false;
+#else
+  std::string fsm_ipc_path_;
+  FsMonitor fsmonitor_;
+  bool fsm_active_ = false;
+  std::unordered_map<std::string, size_t> dirs_by_path_;
 #endif
 };
 

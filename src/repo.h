@@ -111,7 +111,8 @@ class Repo {
   EolCache& eol_cache() { return eol_cache_; }
 
   // Head can be null, in which case has_staged will be false.
-  IndexStats GetIndexStats(const git_oid* head, git_config* cfg, bool collect_paths = false);
+  IndexStats GetIndexStats(const git_oid* head, git_config* cfg, bool collect_paths = false,
+                           bool want_unstaged = true, bool want_untracked = true);
 
   // Returns gitlink (submodule) entries recorded in the index.
   const std::vector<Gitlink>& GetGitlinks(bool refresh = true);
