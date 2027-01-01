@@ -1302,6 +1302,7 @@ bool HandleLog(Repo* repo, git_config* cfg, const git_oid* head_target, const st
                bool tty, const std::string& req_id, std::string& out) {
   bool oneline = false;
   bool format_hash_subject = false;
+  bool ends_with_newline = true;
   int max_count = -1;
   int decorate_opt = -1;  // -1 = auto, 0 = no, 1 = yes
   bool saw_head = false;
@@ -1311,6 +1312,8 @@ bool HandleLog(Repo* repo, git_config* cfg, const git_oid* head_target, const st
       oneline = true;
     } else if (a == "--format=%h %s" || a == "--pretty=%h %s" || a == "--pretty=format:%h %s") {
       format_hash_subject = true;
+      // Unlike `tformat:`, `format:` only separates commits.
+      ends_with_newline = !StartsWith(a, "--pretty=format:");
     } else if (a == "--no-decorate") {
       decorate_opt = 0;
     } else if (a == "--decorate" || a == "--decorate=short") {
@@ -1501,6 +1504,7 @@ bool HandleLog(Repo* repo, git_config* cfg, const git_oid* head_target, const st
     payload.append(entries[i].summary);
     payload.push_back('\n');
   }
+  if (!ends_with_newline && !payload.empty()) payload.pop_back();
   ReplyDone(req_id, 0, payload, out);
   return true;
 }

@@ -885,6 +885,7 @@ test('::git and ::eol control commands', { timeout: 60000 }, async (t) => {
     ['log', '--oneline', '-2'],
     ['log', '--oneline', '--decorate', '-2'],
     ['log', '-1', '--format=%h %s'],
+    ['log', '-2', '--pretty=format:%h %s'],
     ['status'],
     ['status', '-s'],
     ['status', '-sb'],
