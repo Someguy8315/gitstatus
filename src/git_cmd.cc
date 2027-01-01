@@ -3542,6 +3542,121 @@ bool HandleShow(Repo* repo, git_config* cfg, const std::string& workdir,
   return true;
 }
 
+// Matches a pathspec with `*` and `?`, which also match slashes.
+bool MatchesGlob(const std::string& path, const std::string& glob) {
+  size_t p = 0, g = 0, star = std::string::npos, retry = 0;
+  while (p != path.size()) {
+    if (g != glob.size() && glob[g] == '*') {
+      star = g++;
+      retry = p;
+    } else if (g != glob.size() && (glob[g] == '?' || glob[g] == path[p])) {
+      ++g;
+      ++p;
+    } else if (star != std::string::npos) {
+      g = star + 1;
+      p = ++retry;
+    } else {
+      return false;
+    }
+  }
+  while (g != glob.size() && glob[g] == '*') ++g;
+  return g == glob.size();
+}
+
+// `git ls-files [-s] [-z] [--error-unmatch] [PATHSPEC...]` lists the index.
+bool HandleLsFiles(Repo* repo, git_config* cfg, const std::string& workdir,
+                   const std::string& target_dir, const std::string& cwd_rel,
+                   const std::vector<std::string>& args, size_t start, bool allow_nul,
+                   const std::string& req_id, std::string& out) {
+  bool stage = false, nul = false, error_unmatch = false, after_dashdash = false;
+  std::vector<std::string> raw, globs;
+  for (size_t i = start; i < args.size(); ++i) {
+    const std::string& a = args[i];
+    if (!after_dashdash && a == "--") {
+      after_dashdash = true;
+    } else if (after_dashdash || a.empty() || a[0] != '-') {
+      if (a.find_first_of("*?") == std::string::npos) {
+        raw.push_back(a);
+        continue;
+      }
+      if (a.find_first_of("[\\") != std::string::npos || a[0] == ':' || IsAbsolutePath(a)) {
+        return false;
+      }
+      for (const std::string& part : Split(a, '/')) {
+        if (part.empty() || part == "." || part == "..") return false;
+      }
+      if (cwd_rel.find_first_of("*?") != std::string::npos) return false;
+      globs.push_back(cwd_rel.empty() ? a : cwd_rel + "/" + a);
+    } else if (a == "-s" || a == "--stage") {
+      stage = true;
+    } else if (a == "-z" && allow_nul) {
+      nul = true;
+    } else if (a == "--error-unmatch") {
+      error_unmatch = true;
+    } else if (a != "-c" && a != "--cached") {
+      return false;
+    }
+  }
+  std::vector<std::string> specs;
+  if (!ResolveStatusPathspecs(raw, target_dir, workdir, specs)) return false;
+  if (raw.empty() && globs.empty()) specs.push_back(cwd_rel);
+  std::unordered_set<std::string> dirs_only;
+  for (size_t i = 0; i != raw.size(); ++i) {
+    if (raw[i].back() == '/') dirs_only.insert(specs[i]);
+  }
+  if (!HasPlainDiffRenderConfig(cfg)) return false;  // For core.quotePath.
+
+  repo->GetGitlinks();  // Refreshes the index.
+  git_index* index = repo->git_index_ptr();
+  std::vector<bool> spec_used(specs.size()), glob_used(globs.size());
+  std::vector<std::pair<std::string, const git_index_entry*>> entries;
+  for (size_t i = 0, n = git_index_entrycount(index); i != n; ++i) {
+    const git_index_entry* e = git_index_get_byindex(index, i);
+    std::string path = e->path;
+    bool matches = false;
+    for (size_t k = 0; k != specs.size(); ++k) {
+      const std::string& spec = specs[k];
+      if (!spec.empty() && (path.compare(0, spec.size(), spec) != 0 ||
+                            (path.size() != spec.size() && path[spec.size()] != '/'))) {
+        continue;
+      }
+      // `file/` doesn't match a file.
+      if (path.size() == spec.size() && dirs_only.count(spec)) return false;
+      matches = true;
+      spec_used[k] = true;
+    }
+    for (size_t k = 0; k != globs.size(); ++k) {
+      if (!MatchesGlob(path, globs[k])) continue;
+      matches = true;
+      glob_used[k] = true;
+    }
+    if (!matches) continue;
+    if (GIT_INDEX_ENTRY_STAGE(e) != 0 || !IsPlainAsciiPath(path)) return false;
+    entries.emplace_back(std::move(path), e);
+  }
+  // With core.ignoreCase, libgit2 sorts differently.
+  if (!IsCaseSensitive(index)) std::sort(entries.begin(), entries.end());
+  std::string payload;
+  for (const auto& entry : entries) {
+    const std::string& path = entry.first;
+    const git_index_entry* e = entry.second;
+    if (stage) {
+      payload.append(FormatOctalMode(e->mode)).append(" ");
+      payload.append(git_oid_tostr_s(&e->id)).append(" 0\t");
+    }
+    std::string shown = cwd_rel.empty() ? path : ToDisplayPath(cwd_rel, path);
+    payload.append(nul ? shown : QuoteIfNeeded(shown, false));
+    payload.push_back(nul ? '\0' : '\n');
+  }
+  if (error_unmatch) {
+    for (const std::vector<bool>* used : {&spec_used, &glob_used}) {
+      if (std::find(used->begin(), used->end(), false) != used->end()) return false;
+    }
+  }
+  ReplyDone(req_id, 0, payload, out);
+  return true;
+}
+
 bool HandleAdd(const Options& opts, RepoCache& cache, Repo* repo, git_config* cfg,
                const git_oid* head_target, const std::string& workdir, const std::string& cwd_rel,
                const std::vector<std::string>& prefix_args, const std::vector<std::string>& args,
@@ -4235,7 +4350,8 @@ void ProcessGitCommand(const Options& opts, RepoCache& cache, const Request& req
                 subcmd == "diff" || subcmd == "diff-files" || subcmd == "diff-index" ||
                 subcmd == "add" || subcmd == "submodule" || subcmd == "su" || subcmd == "sf" ||
                 subcmd == "commit" || subcmd == "switch" || subcmd == "checkout" ||
-                subcmd == "describe" || subcmd == "show");
+                subcmd == "describe" || subcmd == "show" ||
+                subcmd == "ls-files");
   if (!known) {
     ReplyFallback(req.id, out);
     return;
@@ -4318,6 +4434,9 @@ void ProcessGitCommand(const Options& opts, RepoCache& cache, const Request& req
     } else if (subcmd == "show") {
       handled = HandleShow(repo, cfg, workdir, target_dir, args, rest_start, tty, columns, req.id,
                            out);
+    } else if (subcmd == "ls-files" && !literal_pathspecs_env) {
+      handled = HandleLsFiles(repo, cfg, workdir, target_dir, cwd_rel, args, rest_start, allow_nul,
+                              req.id, out);
     } else if (subcmd == "add" && allow_writes) {
       handled = HandleAdd(opts, cache, repo, cfg, head_target, workdir, cwd_rel, prefix_args, args,
                           rest_start, req.id, out);

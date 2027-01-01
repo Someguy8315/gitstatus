@@ -1104,6 +1104,27 @@ test('::git and ::eol control commands', { timeout: 240000 }, async (t) => {
   await checkHist('D', ['show', '-s', '--oneline']);
   git(hist, 'reset', '-q', '--hard', last);
 
+  for (const dir of [hist, join(hist, 'Dir'), join(hist, 'deep/deep')]) {
+    for (const args of [[], ['-s'], ['-z'], ['-z', '--stage'], ['--cached', '.'], ['*.txt'], ['--', '*pper.tx?'], ['deep/*'], ['nope'],
+      ['Dir/'], ['*b', 'code.c'], ['--error-unmatch', '*.txt']]) {
+      await checkHist('D', ['ls-files', ...args], dir);
+    }
+  }
+  await checkHist('D', ['ls-files', '../code.c', '../a'], join(hist, 'Dir'));
+  for (const args of [['-o'], ['-m'], ['--eol'], ['[a-c]*'], [':!a'], ['code.c/'], ['--recurse-submodules'], ['../outside']]) {
+    await checkHist('F', ['ls-files', ...args]);
+  }
+  for (const args of [['--error-unmatch', 'nope'], ['--error-unmatch', 'code.c', '*.nope']]) await checkHist('F', ['ls-files', ...args]);
+  // The listing follows changes of the index.
+  writeFileSync(join(hist, 'Added'), 'new\n');
+  await checkHist('D', ['ls-files']);
+  git(hist, 'add', 'Added');
+  await checkHist('D', ['ls-files', '-s']);
+  writeFileSync(join(hist, 'ü'), 'new\n');
+  git(hist, 'add', 'ü');
+  await checkHist('F', ['ls-files']);
+  git(hist, 'reset', '-q', '--hard');
+
   // -z requires the `z` flag; without it, fall back / rewrite clean submodules.
   const zDirect = await queryGit(repo, 'ewpz', 'status', '--porcelain', '-z');
   assert.equal(zDirect.kind, 'D');
