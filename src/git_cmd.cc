@@ -3641,7 +3641,16 @@ bool HandleLsFiles(Repo* repo, git_config* cfg, const std::string& workdir,
   git_index* index = repo->git_index_ptr();
   std::vector<bool> spec_used(specs.size()), glob_used(globs.size());
   std::vector<std::pair<std::string, const git_index_entry*>> entries;
-  for (size_t i = 0, n = git_index_entrycount(index); i != n; ++i) {
+  const size_t n = git_index_entrycount(index);
+#ifdef _WIN32
+  const size_t max_entries = n;
+#else
+  // Git starts quickly here, and shells need longer to read a large reply than Git to list the
+  // files. It still has to read the whole index, so the daemon is faster at listing a small part.
+  const size_t max_entries = std::max<size_t>(5000, n / 10);
+  if (raw.empty() && globs.empty() && cwd_rel.empty() && n > max_entries) return false;
+#endif
+  for (size_t i = 0; i != n; ++i) {
     const git_index_entry* e = git_index_get_byindex(index, i);
     std::string path = e->path;
     bool matches = false;
@@ -3663,6 +3672,7 @@ bool HandleLsFiles(Repo* repo, git_config* cfg, const std::string& workdir,
     }
     if (!matches) continue;
     if (GIT_INDEX_ENTRY_STAGE(e) != 0 || !IsPlainAsciiPath(path)) return false;
+    if (entries.size() == max_entries) return false;
     entries.emplace_back(std::move(path), e);
   }
   // With core.ignoreCase, libgit2 sorts differently.

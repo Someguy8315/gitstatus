@@ -1080,6 +1080,14 @@ test('::git and ::eol control commands', { timeout: 240000 }, async (t) => {
   commit('301 files', many(301, 'b\n'));
   await checkHist('F', ['diff', '--stat', 'HEAD~1', 'HEAD']);
   await checkHist('D', ['diff', '--name-only', 'HEAD~1', 'HEAD']);
+  // Elsewhere than on Windows, Git lists many files faster than a shell reads them from the daemon.
+  const blob = git(hist, 'rev-parse', 'HEAD:code.c').trim();
+  const info = Array.from({ length: 6000 }, (_, i) => `100644 ${blob}\t${i < 5000 ? 'most' : 'some'}/${i}\n`);
+  execFileSync('git', ['update-index', '--index-info'], { cwd: hist, env, input: info.join('') });
+  await checkHist(process.platform === 'win32' ? 'D' : 'F', ['ls-files']);
+  await checkHist('D', ['ls-files', 'most']);
+  await checkHist('D', ['ls-files', 'some']);
+  git(hist, 'reset', '-q');
   // Abbreviations follow the number of packed objects when packs come and go.
   const packDir = join(hist, '.git', 'objects', 'pack');
   const pack = join(packDir, `pack-${'1'.repeat(40)}.pack`);
