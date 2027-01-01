@@ -767,7 +767,7 @@ test('pipe server lifecycle and concurrency', { timeout: 60000 }, async (t) => {
   assert.equal(idleCode, 0);
 });
 
-test('::git and ::eol control commands', { timeout: 60000 }, async (t) => {
+test('::git and ::eol control commands', { timeout: 240000 }, async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'gitstatus-ctrl-'));
   const env = { ...process.env, HOME: root, USERPROFILE: root, XDG_CONFIG_HOME: root,
     GIT_CONFIG_NOSYSTEM: '1', GIT_ALLOW_PROTOCOL: 'file', LC_ALL: 'C',
@@ -988,6 +988,78 @@ test('::git and ::eol control commands', { timeout: 60000 }, async (t) => {
     assert.equal(r.kind, 'D');
     assert.equal(r.body.toString('utf8'), git(v2Repo, ...args));
   }
+
+  // Commits with every kind of change, for diff, show and ls-files.
+  const hist = join(root, 'hist');
+  git(root, 'clone', '-q', '--recurse-submodules', repo, hist);
+  const numbers = (n, change = () => false) =>
+    Array.from({ length: n }, (_, i) => `${change(i) ? 'changed' : 'line'} ${i}\n`).join('');
+  const long = `${'deep/'.repeat(14)}a-rather-long-file-name.txt`;
+  mkdirSync(join(hist, 'deep/'.repeat(14)), { recursive: true });
+  mkdirSync(join(hist, 'Dir'));
+  const commits = [];
+  const commit = (message, files) => {
+    for (const [name, text] of Object.entries(files)) {
+      if (text === null) rmSync(join(hist, name));
+      else writeFileSync(join(hist, name), text);
+    }
+    git(hist, 'add', '-A');
+    git(hist, 'commit', '-qm', message);
+    commits.push(git(hist, 'rev-parse', 'HEAD').trim());
+  };
+  const heading = `void ${'x'.repeat(72)}(int a, int b)\n`; // Git cuts this after a space.
+  commit('base', { [long]: numbers(200), 'Dir/Upper.txt': 'a\n', 'a b.txt': 'one\n', 'bin': Buffer.from([0, 1, 2]),
+    'code.c': heading + numbers(40), 'lower.txt': 'no newline', 'gone.txt': numbers(50) });
+  commit('many changes\n\nBody with two lines,\nlike this one.\n\n\tnot indented',
+    { [long]: numbers(200, i => i % 2), 'a b.txt': 'two\n', 'bin': Buffer.alloc(3000), 'lower.txt': 'newline\n' });
+  commit('Second subject line\ncontinues here\n\nBody.  \n\nEnd.', { 'code.c': heading + numbers(40, i => i === 30) + '\n\tindented\n  spaces\nend\n' });
+  commit('delete', { 'gone.txt': null, 'Dir/Upper.txt': 'a\nb\n' });
+  git(join(hist, 'a-b'), 'commit', '-q', '--allow-empty', '-m', 'moved');
+  commit('submodule', {});
+  git(hist, 'branch', 'topic', commits[1]);
+  git(hist, 'tag', '-am', 'annotated', 'annotated', commits[2]);
+  const [base, , third, fourth, last] = commits;
+  const checkHist = async (kind, args, dir = hist) => {
+    const r = await queryGit(dir, 'ewpzc', ...args);
+    if (kind === 'F') assert.notEqual(r.kind, 'D', `git ${args.join(' ')}`); // Git prints the output.
+    else assert.equal(r.kind, kind, `git ${args.join(' ')}`);
+    if (kind === 'D') assert.deepEqual(r.body.toString('utf8'), gitRaw(dir, ...args).toString('utf8'), `git ${args.join(' ')}`);
+  };
+  for (const mode of [[], ['--stat'], ['--numstat'], ['--shortstat'], ['--name-only'], ['--name-status'], ['-w'], ['-U1'],
+    ['--no-renames'], ['--color=always', '--stat']]) {
+    await checkHist('D', ['diff', ...mode, 'HEAD~3', 'HEAD']);
+    await checkHist('D', ['diff', ...mode, `${third.slice(0, 8)}..${last}`]);
+  }
+  for (const args of [[`${base}...topic`, '--stat'], ['topic..', '--stat'], ['HEAD^^1~1', '@', '--name-only'], ['annotated', 'main', '--stat'],
+    [last, last], [fourth, last, '--', 'Dir'], [base, last, '--stat', '--', 'deep', 'a b.txt'], [base, last, '--name-only', 'Dir/Upper.txt'],
+    ['--color=always', third, last]]) {
+    await checkHist('D', ['diff', ...args]);
+  }
+  await checkHist('D', ['diff', base, last, '--stat', '--', '.'], join(hist, 'Dir'));
+  // Git decides about other forms. Binary patches, hunks without context and trailing blanks differ.
+  for (const args of [[base, last], ['-U0', base, last, '--', 'code.c'], ['nope', last], [base, last, 'nope'], [base, last, '--check'],
+    ['HEAD@{1}', 'HEAD', '--raw'], [base, third, last]]) {
+    await checkHist('F', ['diff', ...args]);
+  }
+  assert.equal((await queryGit(hist, 'ewpz', 'diff', '--stat', base, last)).kind, 'F'); // The width is unknown.
+  assert.equal((await queryGit(hist, 'tewpz', 'diff', base, last)).kind, 'F'); // Git starts a pager.
+  git(hist, 'tag', 'topic');
+  await checkHist('F', ['diff', 'topic', 'HEAD']); // Git warns that the name is ambiguous.
+  git(hist, 'tag', '-d', 'topic');
+  git(hist, 'replace', fourth, third);
+  await checkHist('F', ['diff', fourth, last]);
+  git(hist, 'replace', '-d', fourth);
+  git(hist, 'config', 'submodule.a-b.ignore', 'all');
+  await checkHist('F', ['diff', fourth, last]);
+  git(hist, 'config', '--unset', 'submodule.a-b.ignore');
+  // Renames, also of files that changed, unless the sizes rule them out.
+  git(hist, 'checkout', '-q', '-b', 'renames');
+  commit('rename', { 'code.c': null, 'renamed.c': heading + numbers(41) });
+  await checkHist('F', ['diff', '--stat', 'HEAD~1', 'HEAD']);
+  await checkHist('D', ['diff', '--stat', '--no-renames', 'HEAD~1', 'HEAD']);
+  commit('unrelated', { 'renamed.c': null, 'small.c': 'x\n' });
+  await checkHist('D', ['diff', '--stat', 'HEAD~1', 'HEAD']);
+  git(hist, 'checkout', '-q', 'main');
 
   // -z requires the `z` flag; without it, fall back / rewrite clean submodules.
   const zDirect = await queryGit(repo, 'ewpz', 'status', '--porcelain', '-z');

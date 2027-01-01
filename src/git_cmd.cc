@@ -37,6 +37,7 @@
 #include <cstring>
 #include <ctime>
 #include <map>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <string>
@@ -1977,10 +1978,297 @@ bool HasPlainDiffRenderConfig(git_config* cfg) {
 
 enum class DiffOutMode { kPatch, kStat, kNumstat, kShortstat };
 
+using ObjectPtr = std::unique_ptr<git_object, decltype(&git_object_free)>;
+using TreePtr = std::unique_ptr<git_tree, decltype(&git_tree_free)>;
+using CommitPtr = std::unique_ptr<git_commit, decltype(&git_commit_free)>;
+
+enum class RevKind {
+  kNone,    // Not a revision, so it can be a path.
+  kObject,
+  kUnsure,  // Git has to decide.
+};
+
+// Resolves HEAD, full ref names, unambiguous short names and object IDs, followed by any number of
+// ~N and ^N. Names with several meanings are unsure, because Git warns about them.
+RevKind ResolveRev(git_repository* repo, const std::string& spec, ObjectPtr& out) {
+  size_t end = std::min(spec.find_first_of("~^"), spec.size());
+  std::string base = spec.substr(0, end);
+  for (size_t i = end; i != spec.size(); ++i) {
+    bool digit = spec[i] >= '0' && spec[i] <= '9';
+    if (!digit && spec[i] != '~' && spec[i] != '^') return RevKind::kUnsure;
+  }
+  if (base == "@") base = "HEAD";
+  if (base.empty()) return RevKind::kUnsure;
+  for (unsigned char c : base) {
+    if (std::isalnum(c) || std::strchr("._-/+#", c)) continue;
+    return std::strchr("@{:", c) ? RevKind::kUnsure : RevKind::kNone;
+  }
+  if (base[0] == '-') return RevKind::kUnsure;
+  if (base[0] == '.' || base[0] == '/' || base.find("..") != std::string::npos) {
+    return RevKind::kNone;
+  }
+
+  git_object* found = nullptr;
+  size_t num_refs = 0;
+  for (const char* format : {"", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/", "/HEAD"}) {
+    std::string name = *format == '/' ? "refs/remotes/" + base + format : format + base;
+    git_reference* ref = nullptr;
+    if (git_reference_lookup(&ref, repo, name.c_str()) != 0) continue;
+    ON_SCOPE_EXIT(=) { git_reference_free(ref); };
+    git_reference* resolved = nullptr;
+    if (git_reference_resolve(&resolved, ref) != 0) return RevKind::kUnsure;
+    ON_SCOPE_EXIT(=) { git_reference_free(resolved); };
+    if (++num_refs > 1) break;
+    if (git_object_lookup(&found, repo, git_reference_target(resolved), GIT_OBJECT_ANY) != 0) {
+      return RevKind::kUnsure;
+    }
+  }
+  ObjectPtr object(found, git_object_free);
+  if (num_refs > 1) return RevKind::kUnsure;
+
+  bool hex = base.size() >= 4 && base.size() <= GIT_OID_HEXSZ &&
+             std::all_of(base.begin(), base.end(), [](unsigned char c) { return std::isxdigit(c); });
+  if (hex) {
+    git_oid id;
+    if (git_oid_fromstrn(&id, base.c_str(), base.size()) != 0) return RevKind::kUnsure;
+    int error = git_object_lookup_prefix(&found, repo, &id, base.size(), GIT_OBJECT_ANY);
+    if (error == 0) {
+      ObjectPtr by_id(found, git_object_free);
+      if (object) return RevKind::kUnsure;
+      object = std::move(by_id);
+    } else if (error != GIT_ENOTFOUND) {
+      return RevKind::kUnsure;
+    }
+  }
+  if (!object) return RevKind::kNone;
+
+  if (end != spec.size()) {
+    git_object* peeled = nullptr;
+    if (git_object_peel(&peeled, object.get(), GIT_OBJECT_COMMIT) != 0) return RevKind::kUnsure;
+    CommitPtr commit(reinterpret_cast<git_commit*>(peeled), git_commit_free);
+    auto parent = [&](unsigned n) {
+      git_commit* p = nullptr;
+      if (git_commit_parent(&p, commit.get(), n) != 0) return false;
+      commit.reset(p);
+      return true;
+    };
+    for (size_t i = end; i != spec.size();) {
+      char op = spec[i++];
+      size_t digits = i;
+      while (i != spec.size() && spec[i] >= '0' && spec[i] <= '9') ++i;
+      int n = 1;
+      if (i != digits && !ParseNonNegInt(spec.substr(digits, i - digits), n)) {
+        return RevKind::kUnsure;
+      }
+      if (op == '^') {
+        if (n > 0 && !parent(n - 1)) return RevKind::kUnsure;
+      } else {
+        while (n-- > 0) {
+          if (!parent(0)) return RevKind::kUnsure;
+        }
+      }
+    }
+    object.reset(reinterpret_cast<git_object*>(commit.release()));
+  }
+  out = std::move(object);
+  return RevKind::kObject;
+}
+
+// libgit2 doesn't apply replacement objects and grafts.
+bool ReplacesObjects(git_repository* repo) {
+  git_reference_iterator* iter = nullptr;
+  if (git_reference_iterator_glob_new(&iter, repo, "refs/replace/*") != 0) return true;
+  ON_SCOPE_EXIT(=) { git_reference_iterator_free(iter); };
+  const char* name = nullptr;
+  return git_reference_next_name(&name, iter) != GIT_ITEROVER ||
+         FileExists(git_repository_commondir(repo) + std::string("info/grafts"));
+}
+
+bool NamesFile(const std::string& target_dir, const std::string& arg) {
+  Stat st;
+  std::string norm = NormalizeSlashes(arg);
+  return PathStat(IsAbsolutePath(norm) ? norm : target_dir + "/" + norm, st);
+}
+
+struct TreePair {
+  TreePtr old_tree{nullptr, git_tree_free};  // Null for a root commit.
+  TreePtr new_tree{nullptr, git_tree_free};
+};
+
+bool PeelToTree(const git_object* object, TreePtr& out) {
+  git_object* tree = nullptr;
+  if (git_object_peel(&tree, object, GIT_OBJECT_TREE) != 0) return false;
+  out.reset(reinterpret_cast<git_tree*>(tree));
+  return true;
+}
+
+// Finds the two sides of `git diff A B`, `A..B` and `A...B`. Without them, sets `trees` to null
+// pointers. `num_revs` is the number of arguments that aren't paths.
+void ParseDiffRange(git_repository* repo, const std::string& target_dir,
+                    const std::vector<std::string>& args, bool has_dashdash, TreePair& trees,
+                    size_t& num_revs) {
+  std::vector<ObjectPtr> ends;
+  bool range = false;
+  size_t i = 0;
+  for (; i != args.size(); ++i) {
+    const std::string& a = args[i];
+    size_t dots = a.find("..");
+    ObjectPtr object(nullptr, git_object_free);
+    if (dots == std::string::npos) {
+      RevKind kind = ResolveRev(repo, a, object);
+      if (kind == RevKind::kUnsure) return;
+      if (kind == RevKind::kNone) break;
+      if (range) return;
+      ends.push_back(std::move(object));
+    } else {
+      if (a == ".." || StartsWith(a, "../") || a.find("/..") != std::string::npos) break;
+      if (!ends.empty()) return;
+      bool symmetric = a.compare(dots, 3, "...") == 0;
+      std::string left = a.substr(0, dots);
+      std::string right = a.substr(dots + (symmetric ? 3 : 2));
+      for (const std::string& side : {left, right}) {
+        if (ResolveRev(repo, side.empty() ? "HEAD" : side, object) != RevKind::kObject) return;
+        ends.push_back(std::move(object));
+      }
+      if (symmetric) {
+        git_oid ids[2];
+        for (int j = 0; j != 2; ++j) {
+          git_object* commit = nullptr;
+          if (git_object_peel(&commit, ends[j].get(), GIT_OBJECT_COMMIT) != 0) return;
+          git_oid_cpy(&ids[j], git_object_id(commit));
+          git_object_free(commit);
+        }
+        git_oidarray bases = {};
+        if (git_merge_bases(&bases, repo, &ids[0], &ids[1]) != 0) return;
+        ON_SCOPE_EXIT(&) { git_oidarray_dispose(&bases); };
+        git_object* base = nullptr;
+        // Git warns if there are several.
+        if (bases.count != 1 ||
+            git_object_lookup(&base, repo, &bases.ids[0], GIT_OBJECT_COMMIT) != 0) {
+          return;
+        }
+        ends[0].reset(base);
+      }
+      range = true;
+    }
+    if (!has_dashdash && NamesFile(target_dir, a)) return;  // Ambiguous
+  }
+  if (ends.size() != 2) return;
+  for (size_t j = i; j != args.size(); ++j) {
+    ObjectPtr object(nullptr, git_object_free);
+    if (args[j].find('^') != std::string::npos || !NamesFile(target_dir, args[j]) ||
+        ResolveRev(repo, args[j], object) != RevKind::kNone) {
+      return;
+    }
+  }
+  TreePair res;
+  if (!PeelToTree(ends[0].get(), res.old_tree) || !PeelToTree(ends[1].get(), res.new_tree)) return;
+  trees = std::move(res);
+  num_revs = i;
+}
+
+struct TreeChange {
+  char status;  // A, D, M or T
+  git_oid old_id;
+  git_oid new_id;
+  git_filemode_t old_mode;
+  git_filemode_t new_mode;
+};
+
+using TreeChanges = std::map<std::string, TreeChange>;
+
+// Collects the differences between two trees, where null is an empty one. Skips equal subtrees.
+bool CompareTrees(git_repository* repo, const git_tree* a, const git_tree* b,
+                  const std::string& prefix, const std::vector<std::string>& pathspecs,
+                  TreeChanges& out) {
+  constexpr size_t kMaxTreeChanges = 20000;
+  size_t na = a ? git_tree_entrycount(a) : 0;
+  size_t nb = b ? git_tree_entrycount(b) : 0;
+  for (size_t i = 0, j = 0; i != na || j != nb;) {
+    const git_tree_entry* ea = i != na ? git_tree_entry_byindex(a, i) : nullptr;
+    const git_tree_entry* eb = j != nb ? git_tree_entry_byindex(b, j) : nullptr;
+    if (ea && eb) {
+      int order = git_tree_entry_cmp(ea, eb);
+      if (order < 0) eb = nullptr;
+      if (order > 0) ea = nullptr;
+    }
+    if (ea) ++i;
+    if (eb) ++j;
+    git_filemode_t old_mode = ea ? git_tree_entry_filemode(ea) : GIT_FILEMODE_UNREADABLE;
+    git_filemode_t new_mode = eb ? git_tree_entry_filemode(eb) : GIT_FILEMODE_UNREADABLE;
+    if (ea && eb && old_mode == new_mode &&
+        git_oid_equal(git_tree_entry_id(ea), git_tree_entry_id(eb))) {
+      continue;
+    }
+    std::string path = prefix + git_tree_entry_name(ea ? ea : eb);
+    bool is_dir = (ea ? old_mode : new_mode) == GIT_FILEMODE_TREE;
+    if (!pathspecs.empty() && !MatchesPathspecs(path, pathspecs)) {
+      std::string dir = path + "/";
+      bool above = is_dir && std::any_of(pathspecs.begin(), pathspecs.end(), [&](const auto& spec) {
+        return StartsWith(spec, dir.c_str());
+      });
+      if (!above) continue;
+    }
+    if (is_dir) {
+      git_tree* ta = nullptr;
+      git_tree* tb = nullptr;
+      ON_SCOPE_EXIT(&) {
+        git_tree_free(ta);
+        git_tree_free(tb);
+      };
+      if (ea && git_tree_lookup(&ta, repo, git_tree_entry_id(ea)) != 0) return false;
+      if (eb && git_tree_lookup(&tb, repo, git_tree_entry_id(eb)) != 0) return false;
+      if (!CompareTrees(repo, ta, tb, path + "/", pathspecs, out)) return false;
+      continue;
+    }
+    TreeChange c = {};
+    c.status = !ea ? 'A' : !eb ? 'D' : (old_mode ^ new_mode) & 0170000 ? 'T' : 'M';
+    if (ea) git_oid_cpy(&c.old_id, git_tree_entry_id(ea));
+    if (eb) git_oid_cpy(&c.new_id, git_tree_entry_id(eb));
+    c.old_mode = old_mode;
+    c.new_mode = new_mode;
+    if (out.size() >= kMaxTreeChanges) return false;
+    out.emplace(std::move(path), c);
+  }
+  return true;
+}
+
+// Whether Git could show a deleted and an added file as a rename. It doesn't compare files when
+// one is more than twice as large as the other.
+bool MayHaveRenames(git_odb* odb, const TreeChanges& changes) {
+  std::vector<size_t> deleted, added;
+  bool any_added = false, any_deleted = false;
+  for (const auto& kv : changes) {
+    any_added |= kv.second.status == 'A';
+    any_deleted |= kv.second.status == 'D';
+  }
+  if (!any_added || !any_deleted) return false;
+  for (const auto& kv : changes) {
+    const TreeChange& c = kv.second;
+    if (c.status != 'A' && c.status != 'D') continue;
+    bool add = c.status == 'A';
+    size_t size;
+    git_object_t type;
+    if ((add ? c.new_mode : c.old_mode) == GIT_FILEMODE_COMMIT || deleted.size() > 200 ||
+        added.size() > 200 ||
+        git_odb_read_header(&size, &type, odb, add ? &c.new_id : &c.old_id) != 0) {
+      return true;
+    }
+    (add ? added : deleted).push_back(size);
+  }
+  for (size_t d : deleted) {
+    for (size_t a : added) {
+      if (std::min(a, d) * 2 >= std::max(a, d)) return true;
+    }
+  }
+  return false;
+}
+
 struct DiffSubEntry {
   const SubmoduleResult* sub = nullptr;
   bool new_commits = false;
   bool dirty_content = false;
+  const TreeChange* change = nullptr;  // Set for a submodule that differs between two trees.
 };
 
 std::string FormatOctalMode(uint16_t mode) {
@@ -2010,18 +2298,48 @@ std::string FormatStatSummary(size_t files, size_t ins, size_t del) {
   return s;
 }
 
+struct StatLayout {
+  size_t name_width;
+  size_t number_width;
+  size_t graph_width;
+};
+
+// Divides the line between names and graphs like show_stats() in Git's diff.c.
+StatLayout LayOutStat(size_t width, size_t max_name, size_t max_change, size_t number_width,
+                      size_t bin_width) {
+  width = std::max(width, 16 + 6 + number_width);
+  size_t graph = max_change + 4 > bin_width ? max_change : bin_width - 4;
+  size_t name = max_name;
+  if (name + number_width + 6 + graph > width) {
+    size_t share = width * 3 / 8;
+    size_t max_graph = share > number_width + 12 ? share - number_width - 6 : 6;
+    if (graph > max_graph) graph = max_graph;
+    if (name > width - number_width - 6 - graph) {
+      name = width - number_width - 6 - graph;
+    } else {
+      graph = width - number_width - 6 - name;
+    }
+  }
+  return {name, number_width, graph};
+}
+
 // Renders plain `git diff` / `git diff --cached` (unified patch, --stat, --numstat, --shortstat)
 // directly via libgit2 without spawning `git.exe`. Returns false on any non-plain or edge case so
-// the caller falls back to `R` / `F` transparently.
+// the caller falls back to `R` / `F` transparently. With `trees`, compares those instead. `columns`
+// is the width of --stat, or 0 if only output that fits in any usual width is known to match.
 bool TryRenderDirectDiff(Repo* repo, git_config* cfg, const git_oid* head_target, bool cached,
-                         DiffOutMode mode, bool color, bool tty, uint32_t context_lines,
+                         const TreePair* trees, size_t columns, DiffOutMode mode, bool color,
+                         bool tty, uint32_t context_lines,
                          uint32_t xdiff_flags, const std::map<std::string, char>& dirty,
                          const std::unordered_map<std::string, DiffSubEntry>& sub_dirty,
                          std::string& payload_out) {
-  constexpr size_t kMaxDirectDiffFiles = 32;
+  // Without files to read from the working tree, more are still fast.
+  const size_t kMaxDirectDiffFiles = trees ? 300 : 32;
   constexpr size_t kMaxDirectDiffBytes = 512 * 1024;
   if (dirty.size() > kMaxDirectDiffFiles) return false;
   if (!HasPlainDiffRenderConfig(cfg)) return false;
+  // Git ignores the common end of two files only without context, which can change the hunks.
+  if (context_lines == 0) return false;
 
   std::vector<const char*> file_paths;
   file_paths.reserve(dirty.size());
@@ -2030,18 +2348,19 @@ bool TryRenderDirectDiff(Repo* repo, git_config* cfg, const git_oid* head_target
     auto sit = sub_dirty.find(kv.first);
     if (sit != sub_dirty.end()) {
       // Moved submodule commits in patch mode need parent-repo OID abbreviation matching Git.
-      if (mode == DiffOutMode::kPatch && sit->second.new_commits) return false;
+      if (mode == DiffOutMode::kPatch && sit->second.new_commits && !trees) return false;
       continue;
     }
-    const char* attr_names[] = {"diff", "binary", "filter"};
-    const char* attr_vals[3] = {};
-    if (git_attr_get_many(attr_vals, repo->repo(), 0, kv.first.c_str(), 3, attr_names) != 0) {
+    const char* attr_names[] = {"diff", "binary", "filter", "whitespace"};
+    const char* attr_vals[4] = {};
+    if (git_attr_get_many(attr_vals, repo->repo(), 0, kv.first.c_str(), 4, attr_names) != 0) {
       return false;
     }
+    if (color && git_attr_value(attr_vals[3]) != GIT_ATTR_VALUE_UNSPECIFIED) return false;
     git_attr_value_t dv = git_attr_value(attr_vals[0]);
     if (dv == GIT_ATTR_VALUE_STRING || dv == GIT_ATTR_VALUE_FALSE) return false;
     if (git_attr_value(attr_vals[1]) == GIT_ATTR_VALUE_TRUE) return false;
-    if (git_attr_value(attr_vals[2]) == GIT_ATTR_VALUE_STRING) return false;
+    if (!trees && git_attr_value(attr_vals[2]) == GIT_ATTR_VALUE_STRING) return false;
     file_paths.push_back(kv.first.c_str());
   }
 
@@ -2059,7 +2378,7 @@ bool TryRenderDirectDiff(Repo* repo, git_config* cfg, const git_oid* head_target
     ON_SCOPE_EXIT(=) {
       if (owned_index) git_index_free(owned_index);
     };
-    StrSort(file_paths.begin(), file_paths.end(), IsCaseSensitive(index));
+    StrSort(file_paths.begin(), file_paths.end(), trees || IsCaseSensitive(index));
 
     git_diff_options dopt = GIT_DIFF_OPTIONS_INIT;
     dopt.flags = GIT_DIFF_DISABLE_PATHSPEC_MATCH | GIT_DIFF_INDENT_HEURISTIC | xdiff_flags;
@@ -2070,7 +2389,12 @@ bool TryRenderDirectDiff(Repo* repo, git_config* cfg, const git_oid* head_target
     dopt.pathspec.strings = const_cast<char**>(file_paths.data());
     dopt.pathspec.count = file_paths.size();
 
-    if (cached) {
+    if (trees) {
+      if (git_diff_tree_to_tree(&diff, repo->repo(), trees->old_tree.get(), trees->new_tree.get(),
+                                &dopt) != 0) {
+        return false;
+      }
+    } else if (cached) {
       if (!head_target) return false;
       git_commit* commit = nullptr;
       if (git_commit_lookup(&commit, repo->repo(), head_target) != 0) return false;
@@ -2146,8 +2470,22 @@ bool TryRenderDirectDiff(Repo* repo, git_config* cfg, const git_oid* head_target
       ON_SCOPE_EXIT(=) { git_patch_free(patch); };
       const git_diff_delta* pd = git_patch_get_delta(patch);
       if (pd->flags & GIT_DIFF_FLAG_BINARY) {
-        if (mode != DiffOutMode::kNumstat) return false;
-        rows.push_back({std::move(shown), 0, 0, true});
+        size_t sizes[2] = {};
+        if (mode != DiffOutMode::kNumstat) {
+          if (!trees) return false;
+          git_odb* odb = nullptr;
+          if (git_repository_odb(&odb, repo->repo()) != 0) return false;
+          ON_SCOPE_EXIT(=) { git_odb_free(odb); };
+          const git_oid* ids[2] = {&pd->old_file.id, &pd->new_file.id};
+          for (int side = 0; side != 2; ++side) {
+            git_object_t type;
+            if (!git_oid_is_zero(ids[side]) &&
+                git_odb_read_header(&sizes[side], &type, odb, ids[side]) != 0) {
+              return false;
+            }
+          }
+        }
+        rows.push_back({std::move(shown), sizes[1], sizes[0], true});
         continue;
       }
       size_t ctx = 0, ins = 0, del = 0;
@@ -2184,40 +2522,86 @@ bool TryRenderDirectDiff(Repo* repo, git_config* cfg, const git_oid* head_target
       payload_out = FormatStatSummary(rows.size(), total_ins, total_del);
       return true;
     }
-    // DiffOutMode::kStat: only render when no path truncation or bar scaling occurs.
+    // DiffOutMode::kStat
     size_t max_name = 0;
     size_t max_change = 0;
+    size_t bin_width = 0;
+    size_t num_width = 0;
     for (const StatRow& r : rows) {
-      if (r.shown.size() > max_name) max_name = r.shown.size();
-      if (r.ins + r.del > max_change) max_change = r.ins + r.del;
+      max_name = std::max(max_name, r.shown.size());
+      if (r.is_binary) {
+        bin_width = std::max(bin_width, 14 + DecimalDigits(r.ins) + DecimalDigits(r.del));
+        num_width = 3;
+      } else {
+        max_change = std::max(max_change, r.ins + r.del);
+      }
     }
-    if (max_name > 38) return false;
-    size_t num_width = DecimalDigits(max_change);
-    int limit_width = tty ? 60 : 80;
-    int graph_width =
-        limit_width - static_cast<int>(max_name) - static_cast<int>(num_width) - 6;
-    if (graph_width < 1 || static_cast<int>(max_change) > graph_width) return false;
+    num_width = std::max(num_width, DecimalDigits(max_change));
+    size_t width = columns ? columns : tty ? 60 : 80;
+    StatLayout layout = LayOutStat(width, max_name, max_change, num_width, bin_width);
+    if (!columns && (max_name > 38 || layout.graph_width < max_change ||
+                     max_name + num_width + 6 + max_change > width)) {
+      return false;
+    }
+    auto scale = [&](size_t n) {
+      return n ? 1 + n * (layout.graph_width - 1) / max_change : 0;
+    };
 
     std::string out;
     for (const StatRow& r : rows) {
+      std::string name = r.shown;
+      size_t name_width = layout.name_width;
       out.push_back(' ');
-      out.append(r.shown);
-      out.append(max_name - r.shown.size(), ' ');
+      if (name.size() > name_width) {
+        out.append("...");
+        name_width = name_width > 3 ? name_width - 3 : 0;
+        name.erase(0, name.size() - name_width);
+        size_t slash = name.find('/');
+        if (slash != std::string::npos) name.erase(0, slash);
+      }
+      out.append(name);
+      out.append(name_width - name.size(), ' ');
       out.append(" | ");
-      size_t chg = r.ins + r.del;
-      std::string num = std::to_string(chg);
-      if (num.size() < num_width) out.append(num_width - num.size(), ' ');
+      std::string num = r.is_binary ? "Bin" : std::to_string(r.ins + r.del);
+      out.append(num_width - num.size(), ' ');
       out.append(num);
-      if (chg > 0) {
-        out.push_back(' ');
-        if (r.ins > 0) {
+      size_t ins = r.ins, del = r.del;
+      if (r.is_binary) {
+        if (ins || del) {
+          out.push_back(' ');
+          if (color) out.append(kRed);
+          out.append(std::to_string(del));
+          if (color) out.append(kReset);
+          out.append(" -> ");
           if (color) out.append(kGreen);
-          out.append(r.ins, '+');
+          out.append(std::to_string(ins));
+          if (color) out.append(kReset);
+          out.append(" bytes");
+        }
+        out.push_back('\n');
+        continue;
+      }
+      if (layout.graph_width <= max_change) {
+        size_t total = scale(ins + del);
+        if (total < 2 && ins && del) total = 2;
+        if (ins < del) {
+          ins = scale(ins);
+          del = total - ins;
+        } else {
+          del = scale(del);
+          ins = total - del;
+        }
+      }
+      if (r.ins + r.del > 0) {
+        out.push_back(' ');
+        if (ins > 0) {
+          if (color) out.append(kGreen);
+          out.append(ins, '+');
           if (color) out.append(kReset);
         }
-        if (r.del > 0) {
+        if (del > 0) {
           if (color) out.append(kRed);
-          out.append(r.del, '-');
+          out.append(del, '-');
           if (color) out.append(kReset);
         }
       }
@@ -2246,28 +2630,40 @@ bool TryRenderDirectDiff(Repo* repo, git_config* cfg, const git_oid* head_target
 
   for (const Item& item : items) {
     std::string shown = QuoteIfNeeded(item.path, false);
+    // Git ends names that contain a space with a tab in these lines.
+    std::string label = shown.find(' ') == std::string::npos ? shown : shown + "\t";
     if (item.is_sub) {
-      // Dirty same-commit submodule (new_commits was already rejected for kPatch above).
-      if (!item.sub.sub || item.sub.sub->expected_oid.empty() || item.sub.sub->head_oid.empty()) {
+      std::string old_hex, new_hex;
+      if (const TreeChange* c = item.sub.change) {
+        old_hex = git_oid_tostr_s(&c->old_id);
+        new_hex = git_oid_tostr_s(&c->new_id);
+      } else if (!item.sub.sub || item.sub.sub->expected_oid.empty() || item.sub.sub->head_oid.empty()) {
         return false;
+      } else {
+        // Dirty same-commit submodule (new_commits was already rejected for kPatch above).
+        old_hex = item.sub.sub->expected_oid;
+        new_hex = item.sub.sub->head_oid + "-dirty";
       }
       EmitHeader("diff --git a/" + shown + " b/" + shown);
-      EmitHeader("--- a/" + shown);
-      EmitHeader("+++ b/" + shown);
+      if (const TreeChange* c = item.sub.change) {
+        EmitHeader("index " + ShortOid(odb, c->old_id, abbrev_width) + ".." +
+                   ShortOid(odb, c->new_id, abbrev_width) + " 160000");
+      }
+      EmitHeader("--- a/" + label);
+      EmitHeader("+++ b/" + label);
       if (color) out.append("\x1b[36m");
       out.append("@@ -1 +1 @@");
       if (color) out.append(kReset);
       out.push_back('\n');
       if (color) out.append(kRed);
       out.append("-Subproject commit ");
-      out.append(item.sub.sub->expected_oid);
+      out.append(old_hex);
       if (color) out.append(kReset);
       out.push_back('\n');
       if (color) out.append("\x1b[32m+\x1b[m\x1b[32m");
       else out.push_back('+');
       out.append("Subproject commit ");
-      out.append(item.sub.sub->head_oid);
-      out.append("-dirty");
+      out.append(new_hex);
       if (color) out.append(kReset);
       out.push_back('\n');
       if (out.size() > kMaxDirectDiffBytes) return false;
@@ -2315,17 +2711,19 @@ bool TryRenderDirectDiff(Repo* repo, git_config* cfg, const git_oid* head_target
     }
 
     if (nhunks > 0) {
-      EmitHeader(pd->status == GIT_DELTA_ADDED ? "--- /dev/null" : ("--- a/" + shown));
-      EmitHeader(pd->status == GIT_DELTA_DELETED ? "+++ /dev/null" : ("+++ b/" + shown));
+      EmitHeader(pd->status == GIT_DELTA_ADDED ? "--- /dev/null" : ("--- a/" + label));
+      EmitHeader(pd->status == GIT_DELTA_DELETED ? "+++ /dev/null" : ("+++ b/" + label));
       for (size_t h = 0; h != nhunks; ++h) {
         const git_diff_hunk* hunk = nullptr;
         size_t nlines = 0;
         if (git_patch_get_hunk(&hunk, &nlines, patch, h) != 0 || !hunk) return false;
         std::string hdr(hunk->header, hunk->header_len);
+        // Git also trims the function name after shortening it.
+        while (!hdr.empty() && std::isspace(static_cast<unsigned char>(hdr.back()))) hdr.pop_back();
         if (!color) {
           out.append(hdr);
+          out.push_back('\n');
         } else {
-          if (!hdr.empty() && hdr.back() == '\n') hdr.pop_back();
           size_t end_at = hdr.find(" @@", 2);
           if (end_at == std::string::npos) return false;
           end_at += 3;
@@ -2358,8 +2756,24 @@ bool TryRenderDirectDiff(Repo* repo, git_config* cfg, const git_oid* head_target
                   (p[body_len - 1] == ' ' || p[body_len - 1] == '\t' || p[body_len - 1] == '\r')) {
                 return false;  // Let Git apply whitespace-error highlighting.
               }
-              if (color) out.append("\x1b[32m+\x1b[m\x1b[32m");
-              else out.push_back('+');
+              if (!color) {
+                out.push_back('+');
+              } else if (!body_len) {
+                if (h + 1 == nhunks) return false;  // Git highlights blank lines at the end.
+                out.append("\x1b[32m+");
+              } else {
+                // Git leaves the indentation up to the last tab uncolored.
+                size_t indent = 0;
+                while (indent != body_len && p[indent] == '\t') ++indent;
+                size_t text = indent;
+                while (text != body_len && p[text] == ' ') ++text;
+                if (text != indent && text != body_len && p[text] == '\t') return false;
+                out.append("\x1b[32m+\x1b[m");
+                out.append(p, indent);
+                out.append("\x1b[32m");
+                p += indent;
+                body_len -= indent;
+              }
               out.append(p, body_len);
               if (color) out.append(kReset);
               if (has_nl) out.push_back('\n');
@@ -2389,11 +2803,85 @@ bool TryRenderDirectDiff(Repo* repo, git_config* cfg, const git_oid* head_target
   return true;
 }
 
+struct TreeDiffFormat {
+  DiffOutMode mode = DiffOutMode::kPatch;
+  bool name_only = false;
+  bool name_status = false;
+  bool color = false;
+  bool no_renames = false;
+  size_t columns = 0;
+  uint32_t context_lines = 3;
+  uint32_t xdiff_flags = 0;
+};
+
+// Renders the differences between two trees, or returns false if Git has to.
+bool RenderTreeDiff(Repo* repo, git_config* cfg, const std::string& workdir, const TreePair& trees,
+                    const std::vector<std::string>& pathspecs, const TreeDiffFormat& format,
+                    std::string& payload) {
+  payload.clear();
+  if (!HasPlainDiffRenderConfig(cfg)) return false;
+  TreeChanges changes;
+  if (!CompareTrees(repo->repo(), trees.old_tree.get(), trees.new_tree.get(), "", pathspecs,
+                    changes)) {
+    return false;
+  }
+
+  std::map<std::string, char> dirty;
+  std::unordered_map<std::string, DiffSubEntry> subs;
+  bool list = format.name_only || format.name_status;
+  for (const auto& kv : changes) {
+    const TreeChange& c = kv.second;
+    if (!IsPlainAsciiPath(kv.first)) return false;
+    bool was_sub = c.old_mode == GIT_FILEMODE_COMMIT, is_sub = c.new_mode == GIT_FILEMODE_COMMIT;
+    if (!list && (c.status == 'T' || (was_sub != is_sub))) return false;
+    if (was_sub && is_sub) {
+      DiffSubEntry entry;
+      entry.new_commits = true;
+      entry.change = &c;
+      subs[kv.first] = entry;
+    }
+    dirty[kv.first] = c.status;
+  }
+
+  // Only ignore=all hides submodules with other commits.
+  ConfigMap settings = subs.empty() ? ReadOutputSettings(cfg) : ComputeHints(cfg, workdir, {}).settings;
+  std::string name;
+  for (auto it = settings.begin(); it != settings.end();) {
+    bool harmless = SubmoduleName(it->first, ".ignore", name) &&
+                    (it->second == "dirty" || it->second == "untracked" || it->second == "none" ||
+                     changes.empty());
+    it = harmless ? settings.erase(it) : std::next(it);
+  }
+  if (!HasPlainConfig(settings, PlainDomain::kDiff, format.color)) return false;
+  if (changes.empty()) return true;
+
+  if (!format.no_renames) {
+    git_odb* odb = nullptr;
+    if (git_repository_odb(&odb, repo->repo()) != 0) return false;
+    ON_SCOPE_EXIT(=) { git_odb_free(odb); };
+    if (MayHaveRenames(odb, changes)) return false;
+  }
+  if (list) {
+    for (const auto& kv : dirty) {
+      if (format.name_status) {
+        payload.push_back(kv.second);
+        payload.push_back('\t');
+      }
+      payload.append(QuoteIfNeeded(kv.first, false));
+      payload.push_back('\n');
+    }
+    return true;
+  }
+  return TryRenderDirectDiff(repo, cfg, nullptr, false, &trees, format.columns, format.mode,
+                             format.color, false, format.context_lines, format.xdiff_flags, dirty,
+                             subs, payload);
+}
+
 bool HandleDiff(const Options& opts, RepoCache& cache, Repo* repo, git_config* cfg,
                 const git_oid* head_target, const std::string& workdir,
                 const std::string& target_dir, const std::string& cwd_rel,
                 const std::vector<std::string>& prefix_args, const std::vector<std::string>& args,
-                size_t start, bool tty, const std::string& req_id, std::string& out,
+                size_t start, bool tty, size_t columns, const std::string& req_id, std::string& out,
                 RepoHints& hints_out, bool& hints_ready) {
   enum class IgnoreSub { kNone, kDirty, kAll };
   bool cached = false;
@@ -2411,6 +2899,7 @@ bool HandleDiff(const Options& opts, RepoCache& cache, Repo* repo, git_config* c
   uint32_t xdiff_flags = 0;
   bool other_flags = false;
   bool other_direct_flags = false;
+  bool no_renames = false;
   bool after_dashdash = false;
   std::vector<std::string> raw_pathspecs;
   std::vector<bool> pathspec_after_dd;
@@ -2492,6 +2981,8 @@ bool HandleDiff(const Options& opts, RepoCache& cache, Repo* repo, git_config* c
       if (!ParseNonNegInt(a.substr(10), n)) return false;
       context_lines = static_cast<uint32_t>(n);
       other_flags = true;
+    } else if (a == "--no-renames") {
+      no_renames = true;
     } else if (IsSafeDiffFlag(a)) {
       other_flags = true;
       other_direct_flags = true;
@@ -2502,6 +2993,53 @@ bool HandleDiff(const Options& opts, RepoCache& cache, Repo* repo, git_config* c
       return false;
     }
   }
+
+  int out_modes = (name_only ? 1 : 0) + (name_status ? 1 : 0) + (stat_flag ? 1 : 0) +
+                  (numstat_flag ? 1 : 0) + (shortstat_flag ? 1 : 0) + (patch_flag ? 1 : 0);
+  DiffOutMode mode = stat_flag ? DiffOutMode::kStat
+                     : numstat_flag ? DiffOutMode::kNumstat
+                     : shortstat_flag ? DiffOutMode::kShortstat
+                                      : DiffOutMode::kPatch;
+
+  // Differences between commits don't depend on the working tree or the index.
+  std::vector<std::string> positionals;
+  if (is_head) positionals.push_back("HEAD");
+  for (size_t i = 0; i != raw_pathspecs.size() && !pathspec_after_dd[i]; ++i) {
+    positionals.push_back(raw_pathspecs[i]);
+  }
+  TreePair trees;
+  size_t num_revs = 0;
+  if (!positionals.empty() && !cached) {
+    ParseDiffRange(repo->repo(), target_dir, positionals, after_dashdash, trees, num_revs);
+  }
+  if (trees.new_tree) {
+    std::vector<std::string> raw(raw_pathspecs.begin() + (num_revs - is_head), raw_pathspecs.end());
+    std::vector<std::string> specs;
+    TreeDiffFormat format;
+    format.mode = mode;
+    format.name_only = name_only;
+    format.name_status = name_status;
+    format.color = color_opt == 1;
+    format.no_renames = no_renames;
+    format.columns = columns;
+    format.context_lines = context_lines;
+    format.xdiff_flags = xdiff_flags;
+    std::string payload;
+    if (!tty && !other_direct_flags && !explicit_ignore_sub && out_modes <= 1 &&
+        ResolveStatusPathspecs(raw, target_dir, workdir, specs) &&
+        !ReplacesObjects(repo->repo()) &&
+        RenderTreeDiff(repo, cfg, workdir, trees, specs, format, payload)) {
+      ReplyDone(req_id, 0, payload, out);
+    } else {
+      ReplyFallback(req_id, out);  // Skipping clean submodules wouldn't help.
+    }
+    return true;
+  }
+  if (no_renames) {
+    other_flags = true;
+    other_direct_flags = true;
+  }
+
   if (cached && is_head) return false;
   if ((cached || is_head) && !head_target) return false;
 
@@ -2536,8 +3074,6 @@ bool HandleDiff(const Options& opts, RepoCache& cache, Repo* repo, git_config* c
   hints_ready = true;
 
   bool direct_list = !is_head && !other_flags && (name_only != name_status);
-  int out_modes = (name_only ? 1 : 0) + (name_status ? 1 : 0) + (stat_flag ? 1 : 0) +
-                  (numstat_flag ? 1 : 0) + (shortstat_flag ? 1 : 0) + (patch_flag ? 1 : 0);
   bool want_color =
       (color_opt == 1) || (color_opt == -1 && tty && !direct_list && !numstat_flag && !shortstat_flag);
   if (!HasPlainConfig(hints_out.settings, PlainDomain::kDiff, direct_list ? false : want_color)) {
@@ -2625,16 +3161,12 @@ bool HandleDiff(const Options& opts, RepoCache& cache, Repo* repo, git_config* c
 
   if (!is_head && !maybe_rename && !other_direct_flags && !name_only && !name_status &&
       out_modes <= 1) {
-    DiffOutMode mode = DiffOutMode::kPatch;
-    if (stat_flag) mode = DiffOutMode::kStat;
-    else if (numstat_flag) mode = DiffOutMode::kNumstat;
-    else if (shortstat_flag) mode = DiffOutMode::kShortstat;
     bool render_color =
         (mode == DiffOutMode::kPatch || mode == DiffOutMode::kStat) &&
         (color_opt == 1 || (color_opt == -1 && tty));
     std::string payload;
-    if (TryRenderDirectDiff(repo, cfg, head_target, cached, mode, render_color, tty, context_lines,
-                            xdiff_flags, dirty, sub_dirty, payload)) {
+    if (TryRenderDirectDiff(repo, cfg, head_target, cached, nullptr, columns, mode, render_color, tty,
+                            context_lines, xdiff_flags, dirty, sub_dirty, payload)) {
       ReplyDone(req_id, 0, payload, out);
       return true;
     }
@@ -3296,6 +3828,8 @@ void ProcessGitCommand(const Options& opts, RepoCache& cache, const Request& req
   bool allow_foreach_all = flags.find('f') != std::string::npos;
   bool allow_nul = flags.find('z') != std::string::npos;
   bool literal_pathspecs_env = flags.find('L') != std::string::npos;
+  // Without a terminal, $COLUMNS is all that changes the width of --stat.
+  size_t columns = !tty && flags.find('c') != std::string::npos ? 80 : 0;
 
   std::vector<std::string> args(req.extra.begin() + 2, req.extra.end());
 
@@ -3429,7 +3963,7 @@ void ProcessGitCommand(const Options& opts, RepoCache& cache, const Request& req
                              req.id, out, hints, hints_ready);
     } else if (subcmd == "diff") {
       handled = HandleDiff(opts, cache, repo, cfg, head_target, workdir, target_dir, cwd_rel,
-                           prefix_args, args, rest_start, tty, req.id, out, hints, hints_ready);
+                           prefix_args, args, rest_start, tty, columns, req.id, out, hints, hints_ready);
     } else if (subcmd == "add" && allow_writes) {
       handled = HandleAdd(opts, cache, repo, cfg, head_target, workdir, cwd_rel, prefix_args, args,
                           rest_start, req.id, out);
