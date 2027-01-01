@@ -1061,6 +1061,49 @@ test('::git and ::eol control commands', { timeout: 240000 }, async (t) => {
   await checkHist('D', ['diff', '--stat', 'HEAD~1', 'HEAD']);
   git(hist, 'checkout', '-q', 'main');
 
+  for (const mode of [[], ['-s'], ['--stat'], ['--numstat'], ['--name-only'], ['--name-status'], ['-p']]) {
+    for (const format of [[], ['--oneline'], ['--format=%h %s'], ['--format=%H%n%an <%ae> %ad%n%cn %ce %ct %cs %ci%n%T %%'],
+      ['--format='], ['--pretty=tformat:%B'], ['--date=short'], ['--date=iso']]) {
+      const binaryPatch = !mode.length || mode[0] === '-p';
+      for (const rev of ['HEAD', third, binaryPatch ? fourth : base.slice(0, 8)]) await checkHist('D', ['show', ...mode, ...format, rev]);
+    }
+  }
+  for (const args of [[], ['HEAD~1', '--', 'Dir'], ['--stat', fourth, '--', 'Dir', 'gone.txt'], ['HEAD:code.c'], [`${base}:lower.txt`],
+    ['HEAD~1:a b.txt', 'main:Dir/Upper.txt'], ['annotated:code.c'], ['--no-color', '--no-ext-diff', last]]) {
+    await checkHist('D', ['show', ...args]);
+  }
+  await checkHist('D', ['show', 'HEAD:Dir/Upper.txt'], join(hist, 'Dir'));
+  for (const args of [[commits[1]], ['annotated'], ['HEAD:'], ['HEAD:Dir'], ['HEAD:nope'], ['HEAD:dir/Upper.txt'], ['HEAD:./code.c'], ['HEAD:bin'],
+    [':code.c'], ['HEAD', '--', 'code.c'], ['--format=format:%h'], ['--format=fuller'], ['--format=%h %G?'], ['HEAD', 'HEAD~1'],
+    ['--stat', '--name-only']]) {
+    await checkHist('F', ['show', ...args]); // Also the first: a tab in the message, and a binary patch.
+  }
+  assert.equal((await queryGit(hist, 'tewpz', 'show', 'HEAD:code.c')).kind, 'F');
+  git(hist, 'notes', 'add', '-m', 'note');
+  await checkHist('F', ['show', '-s']);
+  git(hist, 'notes', 'remove');
+  git(hist, 'update-ref', '-d', 'refs/notes/commits');
+  writeFileSync(join(hist, '.mailmap'), 'Other <other@example.com> <test@example.com>\n');
+  await checkHist('F', ['show', '-s']);
+  await checkHist('D', ['show', '-s', '--format=%an']);
+  rmSync(join(hist, '.mailmap'));
+  for (const [key, value] of [['log.date', 'iso'], ['format.pretty', 'oneline'], ['log.showSignature', 'true'], ['color.ui', 'always']]) {
+    git(hist, 'config', key, value);
+    await checkHist('F', ['show', '-s']);
+    git(hist, 'config', '--unset', key);
+  }
+  writeFileSync(join(hist, '.gitattributes'), '*.c diff=upper\n');
+  await checkHist('D', ['show', 'HEAD:code.c']);
+  git(hist, 'config', 'diff.upper.textconv', 'tr a-z A-Z <');
+  await checkHist('F', ['show', 'HEAD:code.c']);
+  git(hist, 'config', '--unset', 'diff.upper.textconv');
+  rmSync(join(hist, '.gitattributes'));
+  git(hist, 'merge', '-q', '--no-ff', '-m', 'merge', 'renames');
+  await checkHist('F', ['show']);
+  await checkHist('F', ['show', '-s']);
+  await checkHist('D', ['show', '-s', '--oneline']);
+  git(hist, 'reset', '-q', '--hard', last);
+
   // -z requires the `z` flag; without it, fall back / rewrite clean submodules.
   const zDirect = await queryGit(repo, 'ewpz', 'status', '--porcelain', '-z');
   assert.equal(zDirect.kind, 'D');

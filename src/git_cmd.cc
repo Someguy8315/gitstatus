@@ -3191,6 +3191,357 @@ bool HandleDiff(const Options& opts, RepoCache& cache, Repo* repo, git_config* c
   return false;
 }
 
+bool IsValidUtf8(const char* p, size_t len) {
+  for (size_t i = 0; i < len;) {
+    unsigned char c = p[i];
+    size_t n = c < 0x80 ? 1 : c >= 0xc2 && c < 0xe0 ? 2 : (c & 0xf0) == 0xe0 ? 3
+               : c >= 0xf0 && c < 0xf5 ? 4 : 0;
+    if (!n || len - i < n) return false;
+    for (size_t k = 1; k != n; ++k) {
+      if ((p[i + k] & 0xc0) != 0x80) return false;
+    }
+    unsigned char next = n > 2 ? p[i + 1] : 0;
+    if ((c == 0xe0 && next < 0xa0) || (c == 0xed && next >= 0xa0) || (c == 0xf0 && next < 0x90) ||
+        (c == 0xf4 && next >= 0x90)) {
+      return false;
+    }
+    i += n;
+  }
+  return true;
+}
+
+// Prints the files in `git show REV:PATH...`.
+bool ShowBlobs(git_repository* r, git_config* cfg, const std::vector<std::string>& names,
+               std::string& payload) {
+  constexpr size_t kMaxShowBytes = 8 * 1024 * 1024;
+  for (const std::string& name : names) {
+    size_t colon = name.find(':');
+    std::string path = name.substr(colon + 1);
+    if (path.find('\\') != std::string::npos) return false;
+    for (const std::string& part : Split(path, '/')) {
+      if (part.empty() || part == "." || part == "..") return false;
+    }
+    ObjectPtr rev(nullptr, git_object_free);
+    TreePtr tree(nullptr, git_tree_free);
+    if (ResolveRev(r, name.substr(0, colon), rev) != RevKind::kObject ||
+        !PeelToTree(rev.get(), tree)) {
+      return false;
+    }
+    git_tree_entry* entry = nullptr;
+    if (git_tree_entry_bypath(&entry, tree.get(), path.c_str()) != 0) return false;
+    ON_SCOPE_EXIT(=) { git_tree_entry_free(entry); };
+    if (git_tree_entry_type(entry) != GIT_OBJECT_BLOB) return false;
+    const char* driver = nullptr;
+    if (git_attr_get(&driver, r, 0, path.c_str(), "diff") != 0) return false;
+    if (git_attr_value(driver) == GIT_ATTR_VALUE_STRING) {
+      git_config_entry* textconv = nullptr;
+      std::string key = "diff." + std::string(driver) + ".textconv";
+      int error = git_config_get_entry(&textconv, cfg, key.c_str());
+      git_config_entry_free(textconv);
+      if (error != GIT_ENOTFOUND) return false;
+    }
+    git_blob* blob = nullptr;
+    if (git_blob_lookup(&blob, r, git_tree_entry_id(entry)) != 0) return false;
+    ON_SCOPE_EXIT(=) { git_blob_free(blob); };
+    const char* data = static_cast<const char*>(git_blob_rawcontent(blob));
+    size_t size = git_blob_rawsize(blob);
+    // Some clients decode replies as text.
+    if (payload.size() + size > kMaxShowBytes || (size && std::memchr(data, 0, size)) ||
+        !IsValidUtf8(data, size)) {
+      return false;
+    }
+    payload.append(data, size);
+  }
+  return true;
+}
+
+enum class DateStyle { kDefault, kShort, kIso };
+
+// Formats like `git log --date=...`, in the time zone of the commit.
+bool FormatDate(const git_time& when, DateStyle style, std::string& out) {
+  std::time_t local = static_cast<std::time_t>(when.time + when.offset * 60);
+  if (when.time < 0 || local < 0) return false;
+  std::tm tm = {};
+#ifdef _WIN32
+  if (gmtime_s(&tm, &local) != 0) return false;
+#else
+  if (!gmtime_r(&local, &tm)) return false;
+#endif
+  static const char kDays[] = "SunMonTueWedThuFriSat";
+  static const char kMonths[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
+  int offset = std::abs(when.offset);
+  char zone[16], buf[96];
+  std::snprintf(zone, sizeof(zone), "%c%02d%02d", when.sign == '-' ? '-' : '+', offset / 60,
+                offset % 60);
+  if (style == DateStyle::kDefault) {
+    std::snprintf(buf, sizeof(buf), "%.3s %.3s %d %02d:%02d:%02d %d %s", kDays + 3 * tm.tm_wday,
+                  kMonths + 3 * tm.tm_mon, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec,
+                  tm.tm_year + 1900, zone);
+  } else {
+    int n = std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d", tm.tm_year + 1900, tm.tm_mon + 1,
+                          tm.tm_mday);
+    if (style == DateStyle::kIso) {
+      std::snprintf(buf + n, sizeof(buf) - n, " %02d:%02d:%02d %s", tm.tm_hour, tm.tm_min,
+                    tm.tm_sec, zone);
+    }
+  }
+  out = buf;
+  return true;
+}
+
+// Expands the common placeholders of --format. Returns false for the others.
+bool ExpandCommitFormat(const std::string& format, git_commit* commit, const std::string& abbrev,
+                        DateStyle date_style, std::string& out) {
+  const git_signature* author = git_commit_author(commit);
+  const git_signature* committer = git_commit_committer(commit);
+  for (size_t i = 0; i != format.size(); ++i) {
+    if (format[i] != '%') {
+      out.push_back(format[i]);
+      continue;
+    }
+    if (++i == format.size()) return false;
+    char c = format[i];
+    if (c == 'H') {
+      out.append(git_oid_tostr_s(git_commit_id(commit)));
+    } else if (c == 'h') {
+      out.append(abbrev);
+    } else if (c == 'T') {
+      out.append(git_oid_tostr_s(git_commit_tree_id(commit)));
+    } else if (c == 's') {
+      out.append(CommitSubject(git_commit_message_raw(commit)));
+    } else if (c == 'B') {
+      out.append(git_commit_message_raw(commit));
+    } else if (c == 'n') {
+      out.push_back('\n');
+    } else if (c == '%') {
+      out.push_back('%');
+    } else if (c == 'a' || c == 'c') {
+      if (++i == format.size()) return false;
+      const git_signature* who = c == 'a' ? author : committer;
+      std::string date;
+      switch (format[i]) {
+        case 'n': out.append(who->name); break;
+        case 'e': out.append(who->email); break;
+        case 't': out.append(std::to_string(who->when.time)); break;
+        case 'd':
+        case 's':
+        case 'i': {
+          DateStyle style = format[i] == 'd' ? date_style
+                            : format[i] == 's' ? DateStyle::kShort
+                                               : DateStyle::kIso;
+          if (!FormatDate(who->when, style, date)) return false;
+          out.append(date);
+          break;
+        }
+        default: return false;
+      }
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+// `git show REV:PATH...` and `git show [COMMIT]` with the common formats. Git uses a pager in
+// terminals, so this only replaces output that goes elsewhere.
+bool HandleShow(Repo* repo, git_config* cfg, const std::string& workdir,
+                const std::string& target_dir, const std::vector<std::string>& args, size_t start,
+                bool tty, size_t columns, const std::string& req_id, std::string& out) {
+  if (tty) return false;
+  git_repository* r = repo->repo();
+  enum class Header { kMedium, kOneline, kFormat };
+  Header header = Header::kMedium;
+  std::string user_format;
+  DateStyle date_style = DateStyle::kDefault;
+  TreeDiffFormat format;
+  bool no_patch = false, has_dashdash = false;
+  int modes = 0, headers = 0;
+  size_t num_options = 0;
+  std::vector<std::string> positionals, raw_paths;
+  for (size_t i = start; i < args.size(); ++i) {
+    const std::string& a = args[i];
+    if (has_dashdash) {
+      raw_paths.push_back(a);
+      continue;
+    }
+    if (a == "--") {
+      has_dashdash = true;
+      continue;
+    }
+    if (a.empty()) return false;
+    if (a[0] != '-') {
+      positionals.push_back(a);
+      continue;
+    }
+    ++num_options;
+    if (a == "-s" || a == "--no-patch") {
+      no_patch = true;
+      ++modes;
+    } else if (a == "--stat") {
+      format.mode = DiffOutMode::kStat;
+      ++modes;
+    } else if (a == "--numstat") {
+      format.mode = DiffOutMode::kNumstat;
+      ++modes;
+    } else if (a == "--shortstat") {
+      format.mode = DiffOutMode::kShortstat;
+      ++modes;
+    } else if (a == "-p" || a == "--patch") {
+      ++modes;
+    } else if (a == "--name-only") {
+      format.name_only = true;
+      ++modes;
+    } else if (a == "--name-status") {
+      format.name_status = true;
+      ++modes;
+    } else if (a == "--oneline") {
+      header = Header::kOneline;
+      ++headers;
+    } else if (StartsWith(a, "--format=") || StartsWith(a, "--pretty=")) {
+      user_format = a.substr(9);
+      ++headers;
+      if (user_format == "oneline" || user_format == "short" || user_format == "full") return false;
+      if (user_format == "medium") continue;
+      if (StartsWith(user_format, "tformat:")) {
+        user_format.erase(0, 8);
+      } else if (!user_format.empty() && user_format.find('%') == std::string::npos) {
+        return false;  // Another built-in or configured format.
+      } else if (StartsWith(user_format, "format:")) {
+        return false;  // Ends without a newline.
+      }
+      header = Header::kFormat;
+    } else if (a == "--date=short") {
+      date_style = DateStyle::kShort;
+    } else if (a == "--date=iso") {
+      date_style = DateStyle::kIso;
+    } else if (a == "--no-renames") {
+      format.no_renames = true;
+    } else if (a == "-w" || a == "--ignore-all-space") {
+      format.xdiff_flags |= GIT_DIFF_IGNORE_WHITESPACE;
+    } else if (a == "-b" || a == "--ignore-space-change") {
+      format.xdiff_flags |= GIT_DIFF_IGNORE_WHITESPACE_CHANGE;
+    } else if (StartsWith(a, "-U")) {
+      int n = 0;
+      if (!ParseNonNegInt(a.substr(2), n)) return false;
+      format.context_lines = static_cast<uint32_t>(n);
+    } else if (a != "--no-color" && a != "--color=never" && a != "--no-ext-diff" &&
+               a != "--no-decorate") {
+      return false;
+    }
+  }
+  if (modes > 1 || headers > 1 || ReplacesObjects(r)) return false;
+
+  std::string payload;
+  size_t num_blobs = std::count_if(positionals.begin(), positionals.end(), [](const auto& a) {
+    return a.find(':') != std::string::npos;
+  });
+  if (num_blobs) {
+    if (num_blobs != positionals.size() || num_options || !raw_paths.empty()) return false;
+    for (const std::string& a : positionals) {
+      if (!has_dashdash && NamesFile(target_dir, a)) return false;
+    }
+    if (!ShowBlobs(r, cfg, positionals, payload)) return false;
+    ReplyDone(req_id, 0, payload, out);
+    return true;
+  }
+
+  if (positionals.size() > 1) return false;
+  ObjectPtr object(nullptr, git_object_free);
+  std::string rev = positionals.empty() ? "HEAD" : positionals[0];
+  if (ResolveRev(r, rev, object) != RevKind::kObject ||
+      git_object_type(object.get()) != GIT_OBJECT_COMMIT ||
+      (!has_dashdash && NamesFile(target_dir, rev))) {
+    return false;
+  }
+  git_commit* commit = reinterpret_cast<git_commit*>(object.get());
+  if (git_commit_parentcount(commit) > 1 && (!no_patch || header == Header::kMedium)) return false;
+
+  // Settings that change the header or add to it.
+  ConfigMap settings = ReadConfig(cfg, "^(log|notes|mailmap|format|i18n|color)\\.|^core\\.notesref$");
+  for (const auto& kv : settings) {
+    if (!StartsWith(kv.first, "color.") && kv.first != "i18n.commitencoding") return false;
+    if (ToLowerAscii(kv.second).find("always") != std::string::npos) return false;
+  }
+  git_reference* notes = nullptr;
+  if (git_reference_lookup(&notes, r, "refs/notes/commits") != GIT_ENOTFOUND) {
+    git_reference_free(notes);
+    return false;
+  }
+  const char* encoding = git_commit_message_encoding(commit);
+  if (encoding && ToLowerAscii(encoding) != "utf-8") return false;
+  const char* message = git_commit_message_raw(commit);
+  const git_signature* author = git_commit_author(commit);
+  const git_signature* committer = git_commit_committer(commit);
+  if (!message || !author || !committer) return false;
+  for (const char* text : {message, static_cast<const char*>(author->name),
+                           static_cast<const char*>(committer->name)}) {
+    if (!IsValidUtf8(text, std::strlen(text))) return false;
+  }
+
+  auto get_abbrev = [&] {
+    git_odb* odb = nullptr;
+    if (git_repository_odb(&odb, r) != 0) odb = nullptr;
+    std::string res = ShortOid(odb, *git_commit_id(commit), AbbrevWidth(r, cfg));
+    git_odb_free(odb);
+    return res;
+  };
+  bool separate = true;
+  if (header == Header::kOneline) {
+    payload = get_abbrev() + " " + CommitSubject(message) + "\n";
+    separate = false;
+  } else if (header == Header::kFormat) {
+    if (user_format.empty()) {
+      separate = false;
+    } else {
+      std::string abbrev = user_format.find("%h") == std::string::npos ? "" : get_abbrev();
+      if (!ExpandCommitFormat(user_format, commit, abbrev, date_style, payload)) return false;
+      payload.push_back('\n');
+    }
+  } else {
+    // log.mailmap is on by default.
+    if (FileExists(workdir + "/.mailmap") || std::strchr(message, '\t')) return false;
+    std::string date;
+    if (!FormatDate(author->when, date_style, date)) return false;
+    payload = "commit " + std::string(git_oid_tostr_s(git_commit_id(commit))) +
+              "\nAuthor: " + author->name + " <" + author->email + ">\nDate:   " + date + "\n\n";
+    std::string body;
+    for (const std::string& line : Split(message, '\n')) {
+      size_t len = line.size();
+      while (len && std::isspace(static_cast<unsigned char>(line[len - 1]))) --len;
+      if (!len && body.empty()) continue;
+      body.append("    ").append(line, 0, len).push_back('\n');
+    }
+    while (!body.empty() && std::isspace(static_cast<unsigned char>(body.back()))) body.pop_back();
+    if (body.empty()) return false;
+    payload.append(body).push_back('\n');
+  }
+
+  if (!no_patch || !raw_paths.empty()) {
+    TreePair trees;
+    std::vector<std::string> specs;
+    if (!PeelToTree(object.get(), trees.new_tree) ||
+        !ResolveStatusPathspecs(raw_paths, target_dir, workdir, specs)) {
+      return false;
+    }
+    if (git_commit_parentcount(commit)) {
+      git_commit* parent = nullptr;
+      if (git_commit_parent(&parent, commit, 0) != 0) return false;
+      CommitPtr owned(parent, git_commit_free);
+      if (!PeelToTree(reinterpret_cast<git_object*>(parent), trees.old_tree)) return false;
+    }
+    format.columns = columns;
+    std::string diff;
+    if (no_patch || !RenderTreeDiff(repo, cfg, workdir, trees, specs, format, diff) ||
+        diff.empty()) {
+      return false;
+    }
+    if (separate) payload.push_back('\n');
+    payload.append(diff);
+  }
+  ReplyDone(req_id, 0, payload, out);
+  return true;
+}
+
 bool HandleAdd(const Options& opts, RepoCache& cache, Repo* repo, git_config* cfg,
                const git_oid* head_target, const std::string& workdir, const std::string& cwd_rel,
                const std::vector<std::string>& prefix_args, const std::vector<std::string>& args,
@@ -3884,7 +4235,7 @@ void ProcessGitCommand(const Options& opts, RepoCache& cache, const Request& req
                 subcmd == "diff" || subcmd == "diff-files" || subcmd == "diff-index" ||
                 subcmd == "add" || subcmd == "submodule" || subcmd == "su" || subcmd == "sf" ||
                 subcmd == "commit" || subcmd == "switch" || subcmd == "checkout" ||
-                subcmd == "describe");
+                subcmd == "describe" || subcmd == "show");
   if (!known) {
     ReplyFallback(req.id, out);
     return;
@@ -3964,6 +4315,9 @@ void ProcessGitCommand(const Options& opts, RepoCache& cache, const Request& req
     } else if (subcmd == "diff") {
       handled = HandleDiff(opts, cache, repo, cfg, head_target, workdir, target_dir, cwd_rel,
                            prefix_args, args, rest_start, tty, columns, req.id, out, hints, hints_ready);
+    } else if (subcmd == "show") {
+      handled = HandleShow(repo, cfg, workdir, target_dir, args, rest_start, tty, columns, req.id,
+                           out);
     } else if (subcmd == "add" && allow_writes) {
       handled = HandleAdd(opts, cache, repo, cfg, head_target, workdir, cwd_rel, prefix_args, args,
                           rest_start, req.id, out);
