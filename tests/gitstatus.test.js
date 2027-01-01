@@ -1125,6 +1125,11 @@ test('::git and ::eol control commands', { timeout: 240000 }, async (t) => {
   await checkHist('F', ['ls-files']);
   git(hist, 'reset', '-q', '--hard');
 
+  writeFileSync(join(hist, 'new file'), 'new\n');
+  git(hist, 'add', '-N', 'new file');
+  for (const mode of [[], ['--stat'], ['--name-status']]) await checkHist('D', ['diff', ...mode]);
+  git(hist, 'reset', '-q', '--hard');
+
   // -z requires the `z` flag; without it, fall back / rewrite clean submodules.
   const zDirect = await queryGit(repo, 'ewpz', 'status', '--porcelain', '-z');
   assert.equal(zDirect.kind, 'D');

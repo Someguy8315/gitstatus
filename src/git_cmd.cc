@@ -2692,7 +2692,8 @@ bool TryRenderDirectDiff(Repo* repo, git_config* cfg, const git_oid* head_target
 
     if (pd->status != GIT_DELTA_DELETED && git_oid_is_zero(&pd->new_file.id)) return false;
     if (pd->status != GIT_DELTA_ADDED && git_oid_is_zero(&pd->old_file.id)) return false;
-    std::string old_hex = git_oid_is_zero(&pd->old_file.id)
+    // The index has the ID of an empty file for `git add -N`.
+    std::string old_hex = pd->status == GIT_DELTA_ADDED
                               ? std::string(abbrev_width, '0')
                               : ShortOid(odb, pd->old_file.id, abbrev_width);
     std::string new_hex = git_oid_is_zero(&pd->new_file.id)
