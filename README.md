@@ -39,8 +39,9 @@
 > field 36 lists the names of submodules without changes, for which a client can pass
 > `-c submodule.<name>.ignore=dirty` to save Git a look at each, and field 37 lists the settings
 > that affect the output of common commands. These need v1.9.0.
-> Log queries (`lN` and `LN`) use `core.abbrev` or estimate the width from local pack
-> headers. Clients can include `d` to require a daemon with these display changes.
+> Log queries (`lN` and `LN`) use `core.abbrev` or estimate the width from pack
+> headers, including those of alternates. Clients can include `d` to require a daemon with these
+> display changes.
 >
 > After building, run `python tests/test_index.py` to check a persistent daemon as repositories
 > change: rebases with and without index checksums, submodules, upstreams and symlinked configs.

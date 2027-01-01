@@ -69,6 +69,8 @@ ConfigMap ReadOutputSettings(git_config* cfg);
 RepoHints ComputeHints(git_config* cfg, const std::string& workdir,
                        const std::vector<SubmoduleResult>& subs);
 
+// The repository's object directory followed by its alternates, direct and nested, without duplicates.
+std::vector<std::string> ObjectDirs(git_repository* repo);
 unsigned AbbrevWidth(git_repository* repo, git_config* cfg);
 std::string ShortOid(git_odb* odb, const git_oid& oid, size_t len);
 std::string CommitSubject(const char* message);

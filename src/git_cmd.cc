@@ -4313,6 +4313,33 @@ char ResolveEolCode(const char* text_raw, const char* eol_raw, const char* crlf_
 
 }  // namespace
 
+std::vector<std::string> ObjectDirs(git_repository* repo) {
+  constexpr int kMaxDepth = 6;  // Git and libgit2 ignore alternates nested deeper.
+  std::vector<std::string> dirs;
+  std::set<std::string> seen;
+  auto add = [&](const std::string& base, const std::string& path) {
+    std::string dir;
+    if (!ResolveDir(base, path, dir)) return;
+    std::string key = dir;
+#ifdef _WIN32
+    for (char& c : key) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+#endif
+    if (seen.insert(key).second) dirs.push_back(std::move(dir));
+  };
+  add(git_repository_commondir(repo), "objects");
+  size_t begin = 0;
+  for (int depth = 0; depth < kMaxDepth && begin < dirs.size(); ++depth) {
+    for (size_t end = dirs.size(); begin < end; ++begin) {
+      const std::string base = dirs[begin];
+      std::istringstream alternates(ReadSmallFile(base + "/info/alternates"));
+      for (std::string line; std::getline(alternates, line);) {
+        if (!line.empty() && line[0] != '#') add(base, line);
+      }
+    }
+  }
+  return dirs;
+}
+
 // ---------------------------------------------------------------------------
 // Public entry point: ::git
 // ---------------------------------------------------------------------------

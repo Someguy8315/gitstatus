@@ -1098,6 +1098,25 @@ test('::git and ::eol control commands', { timeout: 240000 }, async (t) => {
   for (let i = 0; i < 2; ++i) assert.equal(await abbrev(), 11);
   rmSync(pack);
   assert.equal(await abbrev(), 7);
+  // They include packs of alternates: nested, relative, listed twice, in a cycle or missing.
+  const store = join(root, 'alternates');
+  const alternates = (dir, ...lines) => {
+    mkdirSync(join(dir, 'info'), { recursive: true });
+    writeFileSync(join(dir, 'info', 'alternates'), lines.join('\n') + '\n');
+  };
+  const objects = join(hist, '.git', 'objects');
+  const [near, far] = ['near', 'far'].map(name => join(store, name));
+  for (const dir of [near, far]) mkdirSync(join(dir, 'pack'), { recursive: true });
+  alternates(objects, '# comment', near, near, join(store, 'missing'));
+  alternates(near, '../far', objects);
+  assert.equal(await abbrev(), 7);
+  // 2^20 - 1 objects: counting either directory twice would add a digit.
+  writeFileSync(join(far, 'pack', `pack-${'2'.repeat(40)}.pack`), Buffer.from('PACK\0\0\0\x02\0\x0f\xff\xff', 'latin1'));
+  for (let i = 0; i < 2; ++i) assert.equal(await abbrev(), 10);
+  writeFileSync(join(near, 'pack', `pack-${'3'.repeat(40)}.pack`), Buffer.from('PACK\0\0\0\x02\0\0\0\x01', 'latin1'));
+  assert.equal(await abbrev(), 11);
+  rmSync(join(objects, 'info', 'alternates'));
+  assert.equal(await abbrev(), 7);
   git(hist, 'checkout', '-q', 'main');
 
   for (const mode of [[], ['-s'], ['--stat'], ['--numstat'], ['--name-only'], ['--name-status'], ['-p']]) {
