@@ -1059,6 +1059,37 @@ test('::git and ::eol control commands', { timeout: 240000 }, async (t) => {
   await checkHist('D', ['diff', '--stat', '--no-renames', 'HEAD~1', 'HEAD']);
   commit('unrelated', { 'renamed.c': null, 'small.c': 'x\n' });
   await checkHist('D', ['diff', '--stat', 'HEAD~1', 'HEAD']);
+  // The file that matches can come first or last, and only some paths can count.
+  commit('mixed', { 'small.c': null, 'a.c': numbers(900), 'z.c': 'y\n', 'code.c': numbers(40) });
+  await checkHist('F', ['diff', '--name-only', 'HEAD~1', 'HEAD']);
+  await checkHist('D', ['diff', '--name-only', 'HEAD~1', 'HEAD', '--', 'a.c', 'small.c']);
+  commit('mixed back', { 'small.c': 'x\n', 'a.c': null, 'z.c': null, 'code.c': numbers(41) });
+  await checkHist('F', ['show', '--oneline']);
+  // Without a width, --stat is only known to match if all lines are short.
+  for (const [kind, files] of [['D', ['code.c']], ['F', ['deep']]]) {
+    const args = ['diff', '--stat', commits[0], commits[1], '--', ...files];
+    if (kind === 'D') args.splice(2, 2, 'HEAD~1', 'HEAD');
+    const r = await queryGit(hist, 'ewpz', ...args);
+    assert.equal(r.kind, kind);
+    if (kind === 'D') assert.equal(r.body.toString('utf8'), gitRaw(hist, ...args).toString('utf8'));
+  }
+  // Only lists can have more than 300 files.
+  const many = (n, text) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`many-${i}`, text]));
+  commit('300 files', many(300, 'a\n'));
+  await checkHist('D', ['diff', '--stat', 'HEAD~1', 'HEAD']);
+  commit('301 files', many(301, 'b\n'));
+  await checkHist('F', ['diff', '--stat', 'HEAD~1', 'HEAD']);
+  await checkHist('D', ['diff', '--name-only', 'HEAD~1', 'HEAD']);
+  // Abbreviations follow the number of packed objects when packs come and go.
+  const packDir = join(hist, '.git', 'objects', 'pack');
+  const pack = join(packDir, `pack-${'1'.repeat(40)}.pack`);
+  mkdirSync(packDir, { recursive: true });
+  const abbrev = async () => (await queryGit(hist, 'ewpz', 'show', '-s', '--format=%h')).body.toString('utf8').trim().length;
+  assert.equal(await abbrev(), 7);
+  writeFileSync(pack, Buffer.from('PACK\0\0\0\x02\0\x10\0\0', 'latin1')); // 2^20 objects
+  for (let i = 0; i < 2; ++i) assert.equal(await abbrev(), 11);
+  rmSync(pack);
+  assert.equal(await abbrev(), 7);
   git(hist, 'checkout', '-q', 'main');
 
   for (const mode of [[], ['-s'], ['--stat'], ['--numstat'], ['--name-only'], ['--name-status'], ['-p']]) {

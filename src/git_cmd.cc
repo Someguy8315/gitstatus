@@ -36,6 +36,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <functional>
 #include <map>
 #include <memory>
 #include <set>
@@ -60,6 +61,10 @@ constexpr char kGroupSep = 29;  // ascii 29 separates args within a parallel com
 constexpr size_t kMaxDiffPaths = 10;
 constexpr size_t kMaxDiffHeadPaths = 50;
 constexpr size_t kMaxAddPaths = 200;
+constexpr size_t kMaxTreeDiffFiles = 300;
+constexpr size_t kMaxTreeDiffNames = 20000;  // For --name-only and --name-status.
+// Longer names can be shortened by --stat in narrow terminals.
+constexpr size_t kMaxStatName = 38;
 #ifdef _WIN32
 constexpr size_t kMaxCmdLineBytes = 24000;
 #else
@@ -2178,10 +2183,11 @@ struct TreeChange {
 using TreeChanges = std::map<std::string, TreeChange>;
 
 // Collects the differences between two trees, where null is an empty one. Skips equal subtrees.
+// Stops and returns false when `accept` rejects one.
 bool CompareTrees(git_repository* repo, const git_tree* a, const git_tree* b,
                   const std::string& prefix, const std::vector<std::string>& pathspecs,
+                  const std::function<bool(const std::string&, const TreeChange&)>& accept,
                   TreeChanges& out) {
-  constexpr size_t kMaxTreeChanges = 20000;
   size_t na = a ? git_tree_entrycount(a) : 0;
   size_t nb = b ? git_tree_entrycount(b) : 0;
   for (size_t i = 0, j = 0; i != na || j != nb;) {
@@ -2218,7 +2224,7 @@ bool CompareTrees(git_repository* repo, const git_tree* a, const git_tree* b,
       };
       if (ea && git_tree_lookup(&ta, repo, git_tree_entry_id(ea)) != 0) return false;
       if (eb && git_tree_lookup(&tb, repo, git_tree_entry_id(eb)) != 0) return false;
-      if (!CompareTrees(repo, ta, tb, path + "/", pathspecs, out)) return false;
+      if (!CompareTrees(repo, ta, tb, path + "/", pathspecs, accept, out)) return false;
       continue;
     }
     TreeChange c = {};
@@ -2227,42 +2233,56 @@ bool CompareTrees(git_repository* repo, const git_tree* a, const git_tree* b,
     if (eb) git_oid_cpy(&c.new_id, git_tree_entry_id(eb));
     c.old_mode = old_mode;
     c.new_mode = new_mode;
-    if (out.size() >= kMaxTreeChanges) return false;
+    if (!accept(path, c)) return false;
     out.emplace(std::move(path), c);
   }
   return true;
 }
 
-// Whether Git could show a deleted and an added file as a rename. It doesn't compare files when
-// one is more than twice as large as the other.
-bool MayHaveRenames(git_odb* odb, const TreeChanges& changes) {
-  std::vector<size_t> deleted, added;
-  bool any_added = false, any_deleted = false;
-  for (const auto& kv : changes) {
-    any_added |= kv.second.status == 'A';
-    any_deleted |= kv.second.status == 'D';
-  }
-  if (!any_added || !any_deleted) return false;
-  for (const auto& kv : changes) {
-    const TreeChange& c = kv.second;
-    if (c.status != 'A' && c.status != 'D') continue;
+// Finds out whether Git could show a deleted and an added file as a rename. It doesn't compare files
+// when one is more than twice as large as the other.
+class RenameCheck {
+ public:
+  explicit RenameCheck(git_odb* odb) : odb_(odb) {}
+
+  // Returns true if there may be a rename among the changes so far.
+  bool Add(const TreeChange& c) {
+    if (c.status != 'A' && c.status != 'D') return false;
     bool add = c.status == 'A';
-    size_t size;
-    git_object_t type;
-    if ((add ? c.new_mode : c.old_mode) == GIT_FILEMODE_COMMIT || deleted.size() > 200 ||
-        added.size() > 200 ||
-        git_odb_read_header(&size, &type, odb, add ? &c.new_id : &c.old_id) != 0) {
-      return true;
+    (add ? any_added_ : any_deleted_) = true;
+    pending_.push_back({add, (add ? c.new_mode : c.old_mode) == GIT_FILEMODE_COMMIT,
+                        add ? c.new_id : c.old_id});
+    if (!any_added_ || !any_deleted_) return false;  // Sizes don't matter yet.
+    for (const File& file : pending_) {
+      size_t size;
+      git_object_t type;
+      if (file.is_sub || deleted_.size() > 200 || added_.size() > 200 ||
+          git_odb_read_header(&size, &type, odb_, &file.id) != 0) {
+        return true;
+      }
+      for (size_t other : file.added ? deleted_ : added_) {
+        if (std::min(size, other) * 2 >= std::max(size, other)) return true;
+      }
+      (file.added ? added_ : deleted_).push_back(size);
     }
-    (add ? added : deleted).push_back(size);
+    pending_.clear();
+    return false;
   }
-  for (size_t d : deleted) {
-    for (size_t a : added) {
-      if (std::min(a, d) * 2 >= std::max(a, d)) return true;
-    }
-  }
-  return false;
-}
+
+ private:
+  struct File {
+    bool added;
+    bool is_sub;
+    git_oid id;
+  };
+
+  git_odb* odb_;
+  bool any_added_ = false;
+  bool any_deleted_ = false;
+  std::vector<File> pending_;  // Files whose size is still unknown.
+  std::vector<size_t> added_;
+  std::vector<size_t> deleted_;
+};
 
 struct DiffSubEntry {
   const SubmoduleResult* sub = nullptr;
@@ -2334,7 +2354,7 @@ bool TryRenderDirectDiff(Repo* repo, git_config* cfg, const git_oid* head_target
                          const std::unordered_map<std::string, DiffSubEntry>& sub_dirty,
                          std::string& payload_out) {
   // Without files to read from the working tree, more are still fast.
-  const size_t kMaxDirectDiffFiles = trees ? 300 : 32;
+  const size_t kMaxDirectDiffFiles = trees ? kMaxTreeDiffFiles : 32;
   constexpr size_t kMaxDirectDiffBytes = 512 * 1024;
   if (dirty.size() > kMaxDirectDiffFiles) return false;
   if (!HasPlainDiffRenderConfig(cfg)) return false;
@@ -2443,6 +2463,7 @@ bool TryRenderDirectDiff(Repo* repo, git_config* cfg, const git_oid* head_target
     rows.reserve(items.size());
     size_t total_ins = 0;
     size_t total_del = 0;
+    size_t width = columns ? columns : tty ? 60 : 80;
 
     for (const Item& item : items) {
       std::string shown = QuoteIfNeeded(item.path, false);
@@ -2492,6 +2513,8 @@ bool TryRenderDirectDiff(Repo* repo, git_config* cfg, const git_oid* head_target
       if (git_patch_line_stats(&ctx, &ins, &del, patch) != 0) return false;
       size_t nhunks = git_patch_num_hunks(patch);
       if (d->status == GIT_DELTA_MODIFIED && nhunks == 0 && ins == 0 && del == 0) continue;
+      // Without a known width, the whole line has to fit. See below.
+      if (mode == DiffOutMode::kStat && !columns && shown.size() + 7 + ins + del > width) return false;
       rows.push_back({std::move(shown), ins, del, false});
       total_ins += ins;
       total_del += del;
@@ -2537,9 +2560,8 @@ bool TryRenderDirectDiff(Repo* repo, git_config* cfg, const git_oid* head_target
       }
     }
     num_width = std::max(num_width, DecimalDigits(max_change));
-    size_t width = columns ? columns : tty ? 60 : 80;
     StatLayout layout = LayOutStat(width, max_name, max_change, num_width, bin_width);
-    if (!columns && (max_name > 38 || layout.graph_width < max_change ||
+    if (!columns && (max_name > kMaxStatName || layout.graph_width < max_change ||
                      max_name + num_width + 6 + max_change > width)) {
       return false;
     }
@@ -2821,21 +2843,35 @@ bool RenderTreeDiff(Repo* repo, git_config* cfg, const std::string& workdir, con
                     std::string& payload) {
   payload.clear();
   if (!HasPlainDiffRenderConfig(cfg)) return false;
+  git_odb* odb = nullptr;
+  if (git_repository_odb(&odb, repo->repo()) != 0) return false;
+  ON_SCOPE_EXIT(=) { git_odb_free(odb); };
+
+  // Git repeats all the work after a fallback, so stop at the first change that needs one.
+  bool list = format.name_only || format.name_status;
+  size_t max_changes = list ? kMaxTreeDiffNames : kMaxTreeDiffFiles;
+  // With whitespace options, files can be missing from the output.
+  bool short_names = !list && format.mode == DiffOutMode::kStat && !format.columns &&
+                     !format.xdiff_flags;
+  RenameCheck renames(odb);
   TreeChanges changes;
-  if (!CompareTrees(repo->repo(), trees.old_tree.get(), trees.new_tree.get(), "", pathspecs,
+  auto accept = [&](const std::string& path, const TreeChange& c) {
+    if (changes.size() >= max_changes || !IsPlainAsciiPath(path)) return false;
+    if (short_names && path.size() > kMaxStatName) return false;
+    bool was_sub = c.old_mode == GIT_FILEMODE_COMMIT, is_sub = c.new_mode == GIT_FILEMODE_COMMIT;
+    if (!list && (c.status == 'T' || was_sub != is_sub)) return false;
+    return format.no_renames || !renames.Add(c);
+  };
+  if (!CompareTrees(repo->repo(), trees.old_tree.get(), trees.new_tree.get(), "", pathspecs, accept,
                     changes)) {
     return false;
   }
 
   std::map<std::string, char> dirty;
   std::unordered_map<std::string, DiffSubEntry> subs;
-  bool list = format.name_only || format.name_status;
   for (const auto& kv : changes) {
     const TreeChange& c = kv.second;
-    if (!IsPlainAsciiPath(kv.first)) return false;
-    bool was_sub = c.old_mode == GIT_FILEMODE_COMMIT, is_sub = c.new_mode == GIT_FILEMODE_COMMIT;
-    if (!list && (c.status == 'T' || (was_sub != is_sub))) return false;
-    if (was_sub && is_sub) {
+    if (c.old_mode == GIT_FILEMODE_COMMIT && c.new_mode == GIT_FILEMODE_COMMIT) {
       DiffSubEntry entry;
       entry.new_commits = true;
       entry.change = &c;
@@ -2856,12 +2892,6 @@ bool RenderTreeDiff(Repo* repo, git_config* cfg, const std::string& workdir, con
   if (!HasPlainConfig(settings, PlainDomain::kDiff, format.color)) return false;
   if (changes.empty()) return true;
 
-  if (!format.no_renames) {
-    git_odb* odb = nullptr;
-    if (git_repository_odb(&odb, repo->repo()) != 0) return false;
-    ON_SCOPE_EXIT(=) { git_odb_free(odb); };
-    if (MayHaveRenames(odb, changes)) return false;
-  }
   if (list) {
     for (const auto& kv : dirty) {
       if (format.name_status) {

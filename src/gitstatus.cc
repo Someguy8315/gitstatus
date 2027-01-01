@@ -38,6 +38,7 @@
 #include <future>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -190,7 +191,8 @@ void BumpRefreshEpoch() {
 }
 
 // Git estimates abbreviation width from packed objects. Read just the 12-byte
-// PACK headers, once per request, without enumerating objects or commits.
+// PACK headers, without enumerating objects or commits. Packs are named after their contents, so
+// remember the counts: opening hundreds of files on every request is slow on Windows.
 unsigned AbbrevWidth(git_repository* repo, git_config* cfg) {
   int32_t configured;
   if (!git_config_get_int32(&configured, cfg, "core.abbrev") &&
@@ -209,10 +211,22 @@ unsigned AbbrevWidth(git_repository* repo, git_config* cfg) {
   ON_SCOPE_EXIT(=) { close(fd); };
   if (!ListDir(fd, arena, files, false, true)) return 7;
 #endif
+  static std::mutex mutex;
+  static std::unordered_map<std::string, std::unordered_map<std::string, uint32_t>> cache;
+  std::lock_guard<std::mutex> lock(mutex);
+  if (cache.size() >= 64 && !cache.count(dir)) cache.clear();
+  std::unordered_map<std::string, uint32_t>& known = cache[dir];
+  std::unordered_map<std::string, uint32_t> current;  // Without deleted packs.
   uint64_t count = 0;
   for (const char* name : files) {
     size_t len = std::strlen(name);
     if (len < 10 || std::strncmp(name, "pack-", 5) || std::strcmp(name + len - 5, ".pack")) continue;
+    auto it = known.find(name);
+    if (it != known.end()) {
+      count += it->second;
+      current.insert(*it);
+      continue;
+    }
     std::string path = dir + name;
 #ifdef _WIN32
     FILE* file = _wfopen(WidePath(path.c_str()).c_str(), L"rb");
@@ -224,9 +238,13 @@ unsigned AbbrevWidth(git_repository* repo, git_config* cfg) {
     unsigned char header[12];
     if (std::fread(header, 1, sizeof(header), file) == sizeof(header) &&
         !std::memcmp(header, "PACK", 4)) {
-      count += (uint32_t(header[8]) << 24) | (header[9] << 16) | (header[10] << 8) | header[11];
+      uint32_t objects =
+          (uint32_t(header[8]) << 24) | (header[9] << 16) | (header[10] << 8) | header[11];
+      count += objects;
+      current.emplace(name, objects);
     }
   }
+  known = std::move(current);
   unsigned width = 0;
   for (; count; count >>= 2) ++width;
   return std::max(7u, width);
